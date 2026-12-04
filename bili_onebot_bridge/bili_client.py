@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import time
 import urllib.parse
@@ -55,6 +56,8 @@ SEND_MSG_ERR = {
     25003: "对方隐私设置，禁止私信",
     25005: "你已拉黑对方",
 }
+
+log = logging.getLogger("bili-bridge")
 
 _BILI_IMAGE_HOST_SUFFIXES = (".hdslb.com", ".biliimg.com")
 
@@ -336,8 +339,20 @@ class BiliClient:
         text = (text or "").strip()
         if not text:
             return []
+        parts = _split_bytes(text, chunk_bytes)
+        if len(parts) > 1:
+            # 切点落在哪是能被对方直接验收的指标，不打日志就只能靠对方复述
+            log.info(
+                "文本 %s 字节超过 %s，切成 %s 片: %s",
+                len(text.encode("utf-8")),
+                chunk_bytes,
+                len(parts),
+                " | ".join(
+                    f"{p[:10]}…{p[-10:]}({len(p.encode('utf-8'))}B)" for p in parts
+                ),
+            )
         keys: list[int] = []
-        for part in _split_bytes(text, chunk_bytes):
+        for part in parts:
             await self._throttle()
             data = await self._send_once(
                 receiver_id, 1, json.dumps({"content": part}, ensure_ascii=False)
