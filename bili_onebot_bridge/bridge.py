@@ -515,6 +515,15 @@ class Bridge:
     async def _handle_action(self, action: str, params: dict) -> Any:
         if action in ("send_private_msg", "send_msg"):
             return await self._action_send(params)
+        if action in (
+            "send_private_forward_msg",
+            "send_group_forward_msg",
+            "send_forward_msg",
+        ):
+            # AstrBot 遇到 Node / Nodes 会走合并转发。B 站没有这个概念，
+            # 只能摊平后逐条发；不实现这个 action 的话整条回复会发送失败，
+            # 而且失败发生在 AstrBot 侧，桥这边看不到任何记录。
+            return await self._action_forward(params)
         if action == "send_group_msg":
             raise RuntimeError("本桥不支持群消息，只桥接私信")
         if action == "get_login_info":
@@ -531,6 +540,8 @@ class Bridge:
             return {"yes": True}
         if action == "can_send_record":
             return {"yes": False}
+        if action == "can_send_forward":
+            return {"yes": False}
         if action == "get_friend_list":
             return [
                 {"user_id": uid, "nickname": str(uid), "remark": ""}
@@ -540,6 +551,75 @@ class Bridge:
             uid = int(params.get("user_id") or 0)
             return {"user_id": uid, "nickname": str(uid), "sex": "unknown", "age": 0}
         raise RuntimeError(f"不支持的 OneBot action: {action}")
+
+    def _flatten_nodes(self, messages: Any) -> list[dict]:
+        """把合并转发的 node 数组摊平成普通消息段。
+
+        B 站私信没有「合并转发」，只能铺开成一条条消息。node 的
+        `data.content` 是一段消息段数组，按顺序拼接即可。
+
+        node 自带的发送者名字（name/nickname/uin）要插成一行 —— 合并转发
+        本来就是为了区分「谁说了什么」，摊平后不标名字，这些信息就丢了。
+        但所有 node 都来自同一个人时只标一次，否则同一份转发里会反复出现
+        同一个名字，而且第二处会挂在上一段话的末尾，看起来像新的一条。
+        """
+        out: list[dict] = []
+        if isinstance(messages, dict):
+            messages = [messages]
+        if not isinstance(messages, list):
+            return out
+        items = [m for m in messages if isinstance(m, dict)]
+        if not items:
+            return out
+
+        def label_of(node: dict) -> str:
+            d = node.get("data") or {}
+            name = str(d.get("name") or d.get("nickname") or "").strip()
+            uin = str(d.get("uin") or d.get("user_id") or "").strip()
+            return f"{name}({uin})" if name and uin else (name or uin)
+
+        labels = [
+            label_of(n) if n.get("type") in (None, "node") else "" for n in items
+        ]
+        same_sender = len({x for x in labels if x}) <= 1
+        marked = False
+
+        for idx, node in enumerate(items):
+            if node.get("type") not in (None, "node"):
+                # 已经是普通段，直接放行
+                out.append(node)
+                continue
+            data = node.get("data") or {}
+            who = labels[idx]
+            if who and (not same_sender or not marked):
+                out.append({"type": "text", "data": {"text": f"【{who}】\n"}})
+                marked = True
+            content = data.get("content")
+            if isinstance(content, str):
+                out.append({"type": "text", "data": {"text": content}})
+            elif isinstance(content, list):
+                for seg in content:
+                    if isinstance(seg, dict):
+                        out.append(seg)
+            out.append({"type": "text", "data": {"text": "\n"}})
+        return out
+
+    async def _action_forward(self, params: dict) -> dict:
+        """send_private_forward_msg：摊平后按普通私信逐条发出。"""
+        user_id = int(params.get("user_id") or params.get("group_id") or 0)
+        if not user_id:
+            raise RuntimeError("缺少 user_id")
+        talker = self._down.get(user_id, user_id)
+        if self.cfg.bridge.allow_mids and talker not in self.cfg.bridge.allow_mids:
+            raise RuntimeError(f"B 站 mid {talker} 不在允许列表中")
+
+        raw = params.get("messages") or params.get("message")
+        segments = self._flatten_nodes(raw)
+        if not segments:
+            raise RuntimeError("空的合并转发")
+        nodes = len(raw) if isinstance(raw, list) else 1
+        log.info("合并转发 %s 个 node -> 摊平成 %s 个段", nodes, len(segments))
+        return await self._do_send(talker, user_id, segments)
 
     async def _action_send(self, params: dict) -> dict:
         mt = params.get("message_type") or "private"
@@ -555,7 +635,11 @@ class Bridge:
         segments = parse_chain(params.get("message"))
         if not segments:
             raise RuntimeError("空消息")
+        return await self._do_send(talker, user_id, segments)
 
+    async def _do_send(
+        self, talker: int, user_id: int, segments: list[dict]
+    ) -> dict:
         # 排障用：AstrBot 的 respond 阶段会把 Image 单独拆成一条 action，
         # 不打印原始段类型就分不清「没发图」和「发了但桥没认出来」。
         log.info(
