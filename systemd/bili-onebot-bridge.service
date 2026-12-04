@@ -7,13 +7,13 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/bili-onebot-bridge
 Environment=PYTHONUNBUFFERED=1
-# 敏感项走环境变量，不写进配置文件
+# 敏感项可用环境变量覆盖；config.toml 本身已 chmod 600
 EnvironmentFile=-/opt/bili-onebot-bridge/bridge.env
 ExecStart=/opt/bili-onebot-bridge/.venv/bin/python -m bili_onebot_bridge -c /opt/bili-onebot-bridge/config.toml
 Restart=always
 RestartSec=5
-StandardOutput=append:/var/log/bili-onebot-bridge.log
-StandardError=append:/var/log/bili-onebot-bridge.log
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target

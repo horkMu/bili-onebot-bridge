@@ -1,6 +1,7 @@
 # bili-onebot-bridge 配置示例
 # 复制为 config.toml 后填写。也可以用环境变量覆盖：
 #   BILI_BRIDGE_BILI_SESSDATA / BILI_BRIDGE_BILI_BILI_JCT / BILI_BRIDGE_ONEBOT_TOKEN ...
+# 也可以直接启动后打开内置配置页改（默认 http://127.0.0.1:6200/）。
 
 [onebot]
 # AstrBot aiocqhttp 适配器的反向 WS 地址（universal 端点）
@@ -28,6 +29,8 @@ catchup_on_start = false
 send_min_gap = 1.5
 # 文本切片阈值（B 站上限 2000 字节）
 text_chunk_bytes = 1800
+# 单张图片上限（字节）
+max_image_bytes = 10485760
 msg_batch = 20
 timeout = 20.0
 
@@ -37,7 +40,14 @@ state_file = "state.json"
 log_level = "INFO"
 log_file = ""
 
-# 允许桥接的 B 站 mid 白名单；留空表示不限制（会过滤掉自己的消息）
+# 每次转发新消息时，附带最近 N 条私信作为上下文（0 = 关闭）
+# 相当于 QQ 那边 AstrBot 拿到的会话历史，让模型知道前因后果
+context_size = 6
+# 上下文文本的硬上限（字符），超出从最旧的开始丢
+context_max_chars = 1200
+
+# 只接受这些 B 站 mid 发来的消息；留空 = 不限制（会过滤掉自己的消息）
+# 陌生人私信一律忽略，避免任何人通过私信指挥你的机器人
 allow_mids = [435216816]
 
 # 忽略的消息类型：3/7=撤回 10/11/13/306/501=系统通知
@@ -49,3 +59,13 @@ ignore_msg_types = [3, 7, 10, 11, 13, 306, 501]
 # 注意：TOML 表头之后的所有键都属于该表，所以这段必须放最后。
 [bridge.mapping]
 435216816 = 3668220272
+
+[webui]
+# 内置配置页 / 日志页。默认只监听回环，公网访问请自己套反代 + HTTPS
+enable = true
+host = "127.0.0.1"
+port = 6200
+# 访问令牌；留空表示不校验（只在 127.0.0.1 且你能确定没人转发进来时这么干）
+token = ""
+# 日志页默认回显行数
+log_lines = 300

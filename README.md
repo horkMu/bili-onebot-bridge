@@ -106,6 +106,71 @@ allow_mids = [435216816]        # 只桥接这些人，留空则不限制
 ignore_msg_types = [3, 7, 10, 11, 13, 306, 501]   # 撤回/系统通知
 ```
 
+`allow_mids` 是**陌生人闸门**：不在这里面的 UID 发来的私信，桥会打一行
+`跳过非白名单 UID ... 的消息` 后直接丢弃，既不会转发给 AstrBot，也不会让模型
+看到内容。B 站私信不像 QQ 需要先加好友，任何人不填验证就可能给你发消息，
+所以公开部署时这一项不要留空。
+
+## 会话上下文（让模型知道前因后果）
+
+QQ 那条链路上，AstrBot 自己维护会话历史，模型天然知道上一条聊了什么。
+B 站私信走的是 OneBot 私信，AstrBot 也按 `user_id` 分会话，但因为桥是轮询
+拉取的，如果只转发「当前这一条」，模型看到的上下文是空的，很容易答非所问。
+
+桥的做法是**在每条新消息前面附一段最近对话记录**：
+
+```
+[以下是本会话最近的私信记录，仅作上下文参考，不要重复回应]
+你: 在吗
+我: 在的，刚把桥接跑通
+你: 那表情包能发吗？
+[/上下文]
+
+<本次要回应的新消息>
+```
+
+```toml
+[bridge]
+context_size = 6          # 附几条，0 = 关闭
+context_max_chars = 1200  # 整体字符上限，超出从最旧的开始丢
+```
+
+闲聊场景 6 条足够；如果你希望模型对久远的事有记忆，把它调大，但注意每次
+请求的 token 成本会随之上升。
+
+## 内置配置页 / 日志页
+
+桥自带一个单页控制台，不用改配置文件、不用登服务器：
+
+```toml
+[webui]
+enable = true
+host = "127.0.0.1"   # 默认只听回环，公网访问请套反代 + HTTPS
+port = 6200
+token = ""           # 访问令牌，留空则不校验（仅限本机可信时）
+log_lines = 300
+```
+
+打开 `http://127.0.0.1:6200/?token=<token>` 可以：
+
+- 看运行状态：OneBot 是否连上、B 站账号、映射数、白名单数、运行时长（每 5 秒刷新）；
+- 改配置并**热应用**：SESSDATA、轮询间隔、`context_size`、`allow_mids`、UID 映射、日志级别等；
+  只有 `onebot.url` / `onebot.token` / `onebot.self_id` / `bridge.state_file` 改完需要重启；
+- 看日志：优先读 `bridge.log` 尾部，没有该文件时自动退回 `journalctl -u bili-onebot-bridge`。
+
+两处安全设计：
+
+1. 读配置时密钥一律掩码成 `abcd********wxyz`，把掩码原样提交回来**不会**覆盖真实密钥
+   （服务端用 `keep()` 比对，只有内容真的变了才写盘）；
+2. 保存写盘用「先写 `.tmp` 再 `os.replace`」，并对文件 `chmod 600`，避免半截文件把服务顶挂。
+
+远程服务器上想用配置页，开个 SSH 隧道即可，不用把端口暴露到公网：
+
+```bash
+ssh -N -p 2026 -L 6200:127.0.0.1:6200 root@YOUR_SERVER
+# 然后本地打开 http://127.0.0.1:6200/?token=<token>
+```
+
 ## 配置项速查
 
 | 段 | 键 | 说明 |
@@ -120,7 +185,13 @@ ignore_msg_types = [3, 7, 10, 11, 13, 306, 501]   # 撤回/系统通知
 | | `text_chunk_bytes` | 长文本切片阈值，B 站上限 2000 字节 |
 | | `msg_batch` | 单次拉取消息条数 |
 | `[bridge]` | `state_file` | 去重游标，重启不重发 |
+| | `context_size` | 每条新消息附带的历史条数，0 = 关闭 |
+| | `context_max_chars` | 上下文文本上限（字符） |
 | | `mapping` / `allow_mids` | 见上 |
+| `[webui]` | `enable` | 是否启动内置配置页 |
+| | `host` / `port` | 监听地址，默认 `127.0.0.1:6200` |
+| | `token` | 访问令牌，留空不校验 |
+| | `log_lines` | 日志页默认回显行数 |
 
 所有配置都可用环境变量覆盖：`BILI_BRIDGE_<SECTION>_<KEY>`，例如
 `BILI_BRIDGE_BILI_SESSDATA`、`BILI_BRIDGE_ONEBOT_TOKEN`。
@@ -156,10 +227,11 @@ ignore_msg_types = [3, 7, 10, 11, 13, 306, 501]   # 撤回/系统通知
 ```
 bili_onebot_bridge/
 ├── __main__.py     # CLI 入口
-├── config.py       # 配置加载（tomllib + 环境变量覆盖）
+├── config.py       # 配置加载/保存（tomllib + 环境变量覆盖 + 掩码）
 ├── bili_client.py  # B 站私信 API：Wbi 签名、收发文本/图片、下载图片
 ├── onebot.py       # OneBot v11 反向 WS 客户端 + 消息段编解码
-└── bridge.py       # 轮询循环、去重、双向转换
+├── bridge.py       # 轮询循环、去重、上下文拼装、双向转换、热重载
+└── webui.py        # 内置配置页 / 日志页（aiohttp 单页，无前端依赖）
 scripts/
 ├── run.sh            # 本地启停
 ├── smoke_test.py     # B 站侧自检（登录 + 发文本 + 发图片）

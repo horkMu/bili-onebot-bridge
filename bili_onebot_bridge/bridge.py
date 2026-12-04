@@ -159,6 +159,40 @@ class Bridge:
     async def stop(self) -> None:
         self._stop.set()
 
+    async def reload_config(self, new_cfg: Config) -> list[str]:
+        """配置页保存后热应用，返回需要重启服务才生效的项。"""
+        old = self.cfg
+        needs_restart: list[str] = []
+
+        if (
+            new_cfg.bili.sessdata != old.bili.sessdata
+            or new_cfg.bili.bili_jct != old.bili.bili_jct
+        ):
+            self.bili._sessdata = new_cfg.bili.sessdata.strip()
+            self.bili._bili_jct = (new_cfg.bili.bili_jct or "").strip()
+            await self.bili.close()
+            try:
+                info = await self.bili.login()
+                log.info("凭据已更新并重新登录: %s", info.get("uname"))
+            except Exception as e:
+                log.error("新凭据登录失败: %s", e)
+
+        self.bili.send_min_gap = new_cfg.bili.send_min_gap
+        self.bili._max_image = new_cfg.bili.max_image_bytes
+        self._up = dict(new_cfg.bridge.mapping)
+        self._down = {v: k for k, v in new_cfg.bridge.mapping.items()}
+
+        # 这几项牵涉到已建立的 WebSocket 与 session 存储，热改容易半死不活
+        if new_cfg.onebot.url != old.onebot.url or new_cfg.onebot.token != old.onebot.token:
+            needs_restart.append("onebot.url / onebot.token")
+        if new_cfg.onebot.self_id != old.onebot.self_id:
+            needs_restart.append("onebot.self_id")
+        if Path(new_cfg.bridge.state_file) != Path(old.bridge.state_file):
+            needs_restart.append("bridge.state_file")
+
+        self.cfg = new_cfg
+        return needs_restart
+
     async def _save_loop(self) -> None:
         while True:
             await asyncio.sleep(10)
@@ -222,18 +256,74 @@ class Bridge:
             self.state.mark_seen(talker, [_msg_key(x) for x in new_items])
 
         for item in new_items:
-            if int(item.get("sender") or 0) == self.bili.self_uid:
+            sender = int(item.get("sender") or 0)
+            if sender == self.bili.self_uid:
                 continue  # 自己发的（其他端），不回灌
-            if int(item.get("sender") or 0) in (0,):
+            if sender in (0,):
+                continue
+            # 会话层已经按 allow_mids 过滤过 talker，这里再按发送者过滤一次：
+            # session_type=1 的会话里 sender 一般等于 talker，但 B 站偶尔会把
+            # 系统号/客服号塞进同一个会话，光过滤 talker 不够。
+            if self.cfg.bridge.allow_mids and sender not in self.cfg.bridge.allow_mids:
+                log.info("跳过非白名单 UID %s 的消息（会话 %s）", sender, talker)
                 continue
             if item["msg_type"] in self.cfg.bridge.ignore_msg_types:
                 continue
-            await self._relay_to_onebot(talker, item)
+            await self._relay_to_onebot(talker, item, items)
 
-    async def _relay_to_onebot(self, talker: int, item: dict) -> None:
+    def _build_context(self, item: dict, history: list[dict]) -> str:
+        """把当前消息之前的若干条私信整理成一段上下文。
+
+        AstrBot 自己会维护会话历史，但桥重启、换平台、或者用户在两端交替
+        发言时，它看到的上下文会断。这里在每条新私信前补一小段近文，
+        让模型不至于"失忆"。条数由 bridge.context_size 控制，0 为关闭。
+        """
+        size = int(self.cfg.bridge.context_size or 0)
+        if size <= 0 or not history:
+            return ""
+        key = _msg_key(item)
+        pos = len(history)
+        for i, x in enumerate(history):
+            if _msg_key(x) == key:
+                pos = i
+                break
+        ctx = history[max(0, pos - size) : pos]
+        lines: list[str] = []
+        for x in ctx:
+            sender = int(x.get("sender") or 0)
+            if int(x.get("msg_type") or 0) == 2 or x.get("kind") == "image":
+                body = "[图片]"
+            else:
+                body = (x.get("text") or "").strip().replace("\n", " ")
+            if not body:
+                continue
+            # 以接收方（B 站主人）为"我"，以机器人账号为"你"
+            who = "你" if sender == self.bili.self_uid else "我"
+            lines.append(f"{who}: {body[:200]}")
+        if not lines:
+            return ""
+        text = "\n".join(lines)
+        limit = int(self.cfg.bridge.context_max_chars or 0)
+        if limit and len(text) > limit:
+            text = text[-limit:]
+            nl = text.find("\n")
+            if nl > 0:
+                text = text[nl + 1 :]
+        return (
+            "[以下是本会话最近的私信记录，仅作上下文参考，不要重复回应]\n"
+            f"{text}\n[/上下文]"
+        )
+
+    async def _relay_to_onebot(
+        self, talker: int, item: dict, history: list[dict] | None = None
+    ) -> None:
         user_id = self._up.get(talker, talker)
         kind = item.get("kind")
         segments: list[dict] = []
+
+        ctx = self._build_context(item, history or [])
+        if ctx:
+            segments.append(seg_text(ctx + "\n\n"))
 
         if kind == "text":
             text = (item.get("text") or "").strip()
@@ -312,6 +402,20 @@ class Bridge:
         segments = parse_chain(params.get("message"))
         if not segments:
             raise RuntimeError("空消息")
+
+        # 排障用：AstrBot 的 respond 阶段会把 Image 单独拆成一条 action，
+        # 不打印原始段类型就分不清「没发图」和「发了但桥没认出来」。
+        log.info(
+            "收到消息段: %s",
+            [
+                {
+                    "type": s.get("type"),
+                    "file": str((s.get("data") or {}).get("file") or "")[:60],
+                    "text": str((s.get("data") or {}).get("text") or "")[:40],
+                }
+                for s in segments
+            ],
+        )
 
         # 合并连续文本，图片单独发
         buffer: list[str] = []
