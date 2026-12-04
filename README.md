@@ -139,12 +139,23 @@ B 站私信走的是 OneBot 私信，AstrBot 也按 `user_id` 分会话，但因
 
 ```toml
 [bridge]
-context_size = 6          # 附几条，0 = 关闭
-context_max_chars = 1200  # 整体字符上限，超出从最旧的开始丢
+context_size = 6              # 附几条，0 = 关闭
+context_window_minutes = 30   # 只取最近 30 分钟内的，0 = 不限
+context_max_chars = 1200      # 整体字符上限，超出从最旧的开始丢
 ```
 
-闲聊场景 6 条足够；如果你希望模型对久远的事有记忆，把它调大，但注意每次
-请求的 token 成本会随之上升。
+两道闸门，**先时间后条数**：
+
+1. `context_window_minutes` 先把太旧的丢掉 —— 隔三天再聊，如果还带着三天前的对话，
+   模型会接着旧话题走，答非所问；
+2. 再从剩下的里取最近 `context_size` 条。
+
+顺序不能反。先截条数的话，「最近的 6 条都在时间窗外」会白占配额、结果还是空。
+时间基准取当前这条消息的 `timestamp`，异常（`ts=0`）时退回本机时间；
+时间窗内一条历史都没有时，干脆不注入上下文，而不是塞一段过期内容。
+
+闲聊场景 6 条 / 30 分钟够用。想要更长的记忆就同时调大这两项，代价是每次请求
+多花 token —— 而且 `context_max_chars` 会先兜住，不会无限膨胀。
 
 ## 内置配置页 / 日志页
 
@@ -194,6 +205,7 @@ ssh -N -p 2026 -L 6200:127.0.0.1:6200 root@YOUR_SERVER
 | | `msg_batch` | 单次拉取消息条数 |
 | `[bridge]` | `state_file` | 去重游标，重启不重发 |
 | | `context_size` | 每条新消息附带的历史条数，0 = 关闭 |
+| | `context_window_minutes` | 上下文只取最近多少分钟内的消息，0 = 不限 |
 | | `context_max_chars` | 上下文文本上限（字符） |
 | | `mapping` / `allow_mids` | 见上 |
 | `[webui]` | `enable` | 是否启动内置配置页 |

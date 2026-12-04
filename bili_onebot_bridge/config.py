@@ -96,6 +96,9 @@ class BridgeConfig:
     ignore_msg_types: list[int] = field(default_factory=lambda: [3, 7, 10, 11, 13, 306, 501])
     # 每条新私信前置的上下文条数（0 = 关闭）
     context_size: int = 6
+    # 上下文只取最近 N 分钟内的消息（0 = 不限时间，只按条数）
+    # 有这个闸门后，隔了几天再聊不会把陈年旧账灌进模型
+    context_window_minutes: int = 30
     # 上下文里最多保留多少个字符，防止把整段长对话灌进去
     context_max_chars: int = 1200
     # 状态文件（去重游标）

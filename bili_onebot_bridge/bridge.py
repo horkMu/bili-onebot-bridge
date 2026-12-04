@@ -271,6 +271,27 @@ class Bridge:
                 continue
             await self._relay_to_onebot(talker, item, items)
 
+    def _slice_context(
+        self, history: list[dict], pos: int, size: int, item: dict
+    ) -> list[dict]:
+        """从历史里切出要当前文的那几条。
+
+        两道闸门，先时间后条数：
+        1. `context_window_minutes` 丢掉太旧的 —— 隔三天再聊，把三天前的
+           对话灌进去只会让模型接着旧话题走；
+        2. 再按 `context_size` 取最近 N 条。
+        顺序不能反：先截条数会让"最近 6 条都在时间窗外"时留下空上下文，
+        虽然结果一样，但先按时间过滤语义更直白、也不会白占配额。
+        """
+        pool = history[:pos]
+        window = int(self.cfg.bridge.context_window_minutes or 0)
+        if window > 0:
+            # 以当前这条消息的时间为基准；它异常（ts=0）时退回本机时间
+            base = int(item.get("ts") or 0) or int(time.time())
+            floor = base - window * 60
+            pool = [x for x in pool if int(x.get("ts") or 0) >= floor]
+        return pool[-size:]
+
     @staticmethod
     def _fmt_ts(ts: int) -> str:
         """把秒级时间戳格式化成本地时间；0 或异常值返回空串。"""
@@ -300,7 +321,7 @@ class Bridge:
             if _msg_key(x) == key:
                 pos = i
                 break
-        ctx = history[max(0, pos - size) : pos]
+        ctx = self._slice_context(history, pos, size, item)
         lines: list[str] = []
         for x in ctx:
             sender = int(x.get("sender") or 0)

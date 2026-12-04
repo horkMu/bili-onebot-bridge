@@ -93,8 +93,9 @@ pre#logs{margin:0;padding:12px;max-height:420px;overflow:auto;background:#0a0c10
       </div>
       <div class="grid2">
         <label><span>上下文条数（0 = 关闭）</span><input id="bridge.context_size" type="number" step="1"></label>
-        <label><span>上下文最大字符数</span><input id="bridge.context_max_chars" type="number" step="100"></label>
+        <label><span>只看最近 N 分钟（0 = 不限）</span><input id="bridge.context_window_minutes" type="number" step="5"></label>
       </div>
+      <label><span>上下文最大字符数</span><input id="bridge.context_max_chars" type="number" step="100"></label>
       <label><span>允许的 B站 UID（逗号分隔，留空 = 不限制）</span><input id="bridge.allow_mids" placeholder="435216816"></label>
       <label><span>UID 映射（每行 B站mid:QQ号）</span><textarea id="bridge.mapping" placeholder="435216816:3668220272"></textarea></label>
       <div class="grid2">
@@ -187,7 +188,7 @@ document.getElementById("btn-save").onclick = async () => {
     const payload = {};
     for (const s of SECTIONS) payload[s] = {};
     const nums = new Set(["onebot.self_id","bili.poll_interval","bili.send_min_gap","bili.text_chunk_bytes",
-      "bili.max_image_bytes","bili.msg_batch","bili.timeout","bridge.context_size","bridge.context_max_chars",
+      "bili.max_image_bytes","bili.msg_batch","bili.timeout","bridge.context_size","bridge.context_window_minutes","bridge.context_max_chars",
       "webui.port","webui.log_lines","onebot.reconnect_min","onebot.reconnect_max","onebot.heartbeat"]);
     const bools = new Set(["bili.catchup_on_start","webui.enable"]);
     for (const s of SECTIONS) {
@@ -370,6 +371,7 @@ class WebUI:
                     "allow_mids": c.bridge.allow_mids,
                     "ignore_msg_types": c.bridge.ignore_msg_types,
                     "context_size": c.bridge.context_size,
+                    "context_window_minutes": c.bridge.context_window_minutes,
                     "context_max_chars": c.bridge.context_max_chars,
                     "state_file": c.bridge.state_file,
                     "log_level": c.bridge.log_level,
@@ -448,6 +450,8 @@ class WebUI:
         try:
             if br.get("context_size") is not None:
                 c.bridge.context_size = int(br["context_size"])
+            if br.get("context_window_minutes") is not None:
+                c.bridge.context_window_minutes = int(br["context_window_minutes"])
             if br.get("context_max_chars") is not None:
                 c.bridge.context_max_chars = int(br["context_max_chars"])
         except (TypeError, ValueError):
