@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .bili_client import BiliClient, BiliError, parse_incoming
+from .bili_client import BiliClient, BiliError, PartialSendError, parse_incoming
 from .config import Config
 from .onebot import (
     OneBotReverseClient,
@@ -666,9 +666,23 @@ class Bridge:
             text = "".join(buffer).strip()
             buffer.clear()
             if text:
-                keys = await self.bili.send_text(
-                    talker, text, chunk_bytes=self.cfg.bili.text_chunk_bytes
-                )
+                try:
+                    keys = await self.bili.send_text(
+                        talker, text, chunk_bytes=self.cfg.bili.text_chunk_bytes
+                    )
+                except PartialSendError as e:
+                    # 前几片已经在对方手机上了。登记它们，并让上层知道
+                    # 这次是"半条"，不是"没发"——两种状态的处置完全不同。
+                    self._note_sent(talker, e.sent_keys)
+                    sent_text = sent_text or e.sent_parts > 0
+                    log.error(
+                        "文本只发出去 %s/%s 片（%s 字节），后续片段已放弃：%s",
+                        e.sent_parts,
+                        e.total_parts,
+                        len(text.encode("utf-8")),
+                        e,
+                    )
+                    raise
                 self._note_sent(talker, keys)
                 sent_text = True
 

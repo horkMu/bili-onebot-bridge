@@ -68,6 +68,29 @@ class BiliError(RuntimeError):
         self.code = code
 
 
+class PartialSendError(BiliError):
+    """文本分片发到一半失败。
+
+    已经发出去的那几片不会回滚 —— 对方手机上已经看见了。所以这个异常
+    必须带进度：调用方看到的（整条失败）和对方看到的（半条）不是同一件
+    事，不把中间状态带出来，就只能像以前那样"失败伪装成成功"的反面，
+    「部分成功伪装成完全失败」，一样难查。
+    """
+
+    def __init__(
+        self,
+        msg: str,
+        code: int | None = None,
+        sent_keys: list[int] | None = None,
+        sent_parts: int = 0,
+        total_parts: int = 0,
+    ) -> None:
+        super().__init__(msg, code)
+        self.sent_keys = sent_keys or []
+        self.sent_parts = sent_parts
+        self.total_parts = total_parts
+
+
 def _mixin_key(orig: str) -> str:
     return "".join(orig[i] for i in _MIXIN_TAB if i < len(orig))[:32]
 
@@ -352,11 +375,25 @@ class BiliClient:
                 ),
             )
         keys: list[int] = []
-        for part in parts:
+        for i, part in enumerate(parts, 1):
             await self._throttle()
-            data = await self._send_once(
-                receiver_id, 1, json.dumps({"content": part}, ensure_ascii=False)
-            )
+            try:
+                data = await self._send_once(
+                    receiver_id, 1, json.dumps({"content": part}, ensure_ascii=False)
+                )
+            except BiliError as e:
+                if not keys:
+                    raise
+                # 已经发出去的片收不回来，必须把进度和 msg_key 交出去：
+                # 调用方要据此登记"这几句话确实是我说的"，否则上下文里
+                # 它们会变成"别的终端发的"，模型会以为自己没说过。
+                raise PartialSendError(
+                    f"第 {i}/{len(parts)} 片发送失败（前 {len(keys)} 片已送达）：{e}",
+                    e.code,
+                    sent_keys=keys,
+                    sent_parts=len(keys),
+                    total_parts=len(parts),
+                ) from e
             key = int((data or {}).get("msg_key") or 0)
             if key:
                 keys.append(key)
