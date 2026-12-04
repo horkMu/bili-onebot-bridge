@@ -405,22 +405,78 @@ class BiliClient:
 
 
 # ---------------- 工具函数 ----------------
+# 切分优先级的层次，越靠前越像"话说完了"。同一层里取窗口内最靠后的位置。
+_BREAK_TIERS: tuple[tuple[str, ...], ...] = (
+    ("\n\n",),                                   # 段落
+    ("\n",),                                     # 换行
+    ("。", "！", "？", "!", "?", "；", ";", "…"),  # 句末
+    ("，", ",", "、", "：", ":"),                   # 句中停顿
+    (" ", "\u3000"),                              # 词间空格
+)
+
+
+def _window_end(text: str, limit: int) -> int:
+    """返回不超过 limit 字节的最长前缀的字符下标。"""
+    size = 0
+    end = 0
+    for i, ch in enumerate(text):
+        size += len(ch.encode("utf-8"))
+        if size > limit:
+            return i
+        end = i + 1
+    return end
+
+
+def _find_cut(text: str, limit: int) -> int:
+    """在 limit 字节内找最靠后的自然断点，返回切分下标（断点在返回下标之前）。"""
+    end = _window_end(text, limit)
+    if end <= 0:
+        return 0
+    head = text[:end]
+    # 一段话切得太碎会让对方收到一串碎片，宁可退回更靠后的硬切点。
+    # 阈值取窗口的 40%：1900 字节的窗口至少装 760 字节才算一片。
+    floor = int(end * 0.4)
+    for tier in _BREAK_TIERS:
+        best = -1
+        for sep in tier:
+            idx = head.rfind(sep)
+            if idx >= 0:
+                pos = idx + len(sep)
+                if pos > best:
+                    best = pos
+        if best > 0 and best >= floor:
+            return best
+    return end
+
+
 def _split_bytes(text: str, limit: int) -> list[str]:
-    """按 UTF-8 字节数切片，尽量在换行/句末断开。"""
-    if len(text.encode("utf-8")) <= limit:
+    """按 UTF-8 字节数切片，优先在段落/句子边界断开。
+
+    B 站单条私信上限 2000 字节（超了报 21007），所以必须切。但切点位置
+    直接决定对方读到的是「话说完了」还是「话说一半被吞了」：
+
+        段落 > 换行 > 句末标点 > 逗号顿号 > 空格 > 硬切
+
+    同一层里取窗口内最靠后的位置，让每片尽量装得满；窗口里连一个边界
+    都没有（比如一长串 URL）才退化成按字节累加硬切。
+
+    这个函数原先号称"尽量在换行/句末断开"，实现却是纯字节硬切，切点
+    落在「…的包，」和「和 QQ 从…」之间那种句子正中。文档和实现不符
+    比不写文档更糟——它让人以为不用再查。
+    """
+    if limit <= 0 or len(text.encode("utf-8")) <= limit:
         return [text]
     parts: list[str] = []
-    buf: list[str] = []
-    size = 0
-    for ch in text:
-        b = len(ch.encode("utf-8"))
-        if size + b > limit and buf:
-            parts.append("".join(buf))
-            buf, size = [], 0
-        buf.append(ch)
-        size += b
-    if buf:
-        parts.append("".join(buf))
+    rest = text
+    while rest:
+        if len(rest.encode("utf-8")) <= limit:
+            parts.append(rest)
+            break
+        cut = _find_cut(rest, limit)
+        if cut <= 0:
+            cut = 1
+        parts.append(rest[:cut])
+        rest = rest[cut:]
     return parts
 
 
