@@ -1,0 +1,167 @@
+# bili-onebot-bridge
+
+把 **B 站私信** 变成 **OneBot v11 协议端**，让 AstrBot（或任何 OneBot 客户端）通过 B 站账号收发消息 —— 包括**文字和图片**。
+
+定位和 NapCat / Lagrange 一样：AstrBot 侧完全不用改，它看到的只是一个普通 OneBot 私信好友。
+
+## 为什么需要它
+
+QQ 风控把协议端踢下线时，AstrBot 的 `aiocqhttp` 适配器会永久失联。本桥接把同一条 `aiocqhttp` 通道换个承载层（B 站私信），AstrBot 的插件、会话历史、人格配置、白名单全部照常工作。
+
+## 架构
+
+```
+  你的 B 站 App
+       │  私信
+       ▼
+  B 站服务端  ──HTTP(S)──►  bili-onebot-bridge  ──WebSocket(OneBot v11)──►  AstrBot
+       ▲                    (本工具)                                      (aiocqhttp)
+       └────────────────────────────────────────────────────────────────────┘
+                              回复原路返回
+```
+
+桥接扮演 **反向 WebSocket 客户端**：主动连到 AstrBot 的 `ws_reverse_port`，注册为 `universal` 角色，然后
+
+- **上行**：轮询 `new_sessions` / `fetch_session_msgs`，把新消息包装成 OneBot `post_type=message, message_type=private` 事件推给 AstrBot；
+- **下行**：接收 AstrBot 的 `send_private_msg` action，调 B 站 `send_msg` 接口发出去。
+
+## 快速开始
+
+```bash
+git clone <repo> && cd bili-onebot-bridge
+python3 -m venv .venv && ./.venv/bin/pip install -r requirements.txt
+cp config.example.toml config.toml
+# 编辑 config.toml：填 SESSDATA / bili_jct / onebot.url / onebot.token
+./.venv/bin/python -m bili_onebot_bridge -c config.toml --check   # 只验登录态
+./.venv/bin/python -m bili_onebot_bridge -c config.toml           # 启动
+```
+
+生产环境用 systemd：
+
+```bash
+install -d /opt/bili-onebot-bridge
+cp -r . /opt/bili-onebot-bridge/ && cd /opt/bili-onebot-bridge
+python3 -m venv .venv && ./.venv/bin/pip install -r requirements.txt
+
+cp systemd/bili-onebot-bridge.service /etc/systemd/system/
+cat > /opt/bili-onebot-bridge/bridge.env <<'EOF'
+BILI_BRIDGE_BILI_SESSDATA=...
+BILI_BRIDGE_BILI_BILI_JCT=...
+BILI_BRIDGE_ONEBOT_TOKEN=...
+EOF
+chmod 600 /opt/bili-onebot-bridge/bridge.env
+systemctl daemon-reload && systemctl enable --now bili-onebot-bridge
+journalctl -u bili-onebot-bridge -f
+```
+
+## 获取 SESSDATA / bili_jct
+
+浏览器登录 B 站（**建议用小号或专用号**），F12 → Application → Cookies → `https://www.bilibili.com`：
+
+| Cookie | 用途 |
+| --- | --- |
+| `SESSDATA` | 登录态，桥的全部读写权限 |
+| `bili_jct` | CSRF token，发消息/上传图片必需 |
+
+`buvid3` / `buvid4` 留空会自动获取；如果频繁 412，从浏览器复制固定值填进去。
+
+## AstrBot 侧配置
+
+不需要新建平台，**复用已有的 `aiocqhttp` 平台**：
+
+```json
+{
+  "type": "aiocqhttp",
+  "ws_reverse_host": "0.0.0.0",
+  "ws_reverse_port": 6199,
+  "ws_reverse_token": "<与 config.toml 的 onebot.token 一致>"
+}
+```
+
+然后让 `onebot.url` 指向这个端口。注意区分监听地址：
+
+```bash
+ss -tlnp | grep 6199
+# LISTEN  0  100  172.18.0.1:6199  →  onebot.url = "ws://172.18.0.1:6199/ws"
+# LISTEN  0  100  0.0.0.0:6199     →  onebot.url = "ws://127.0.0.1:6199/ws"
+```
+
+AstrBot 日志出现 `aiocqhttp(OneBot v11) 适配器已连接。` 即握手成功。
+
+## UID 映射（关键设计）
+
+B 站 UID 和 QQ 号是两套 ID。桥接允许把 B 站 mid **映射**成任意 QQ 号：
+
+```toml
+[bridge.mapping]
+435216816 = 3668220272   # B站 mid -> 报给 AstrBot 的 user_id
+```
+
+把自己的 B 站 mid 映射成自己的 QQ 号，AstrBot 侧就会认为「这是老朋友发的消息」，
+于是 **现有的 `id_whitelist`、`admins_id`、会话历史、人格配置全部直接生效，零改动**。
+
+```toml
+[bridge]
+allow_mids = [435216816]        # 只桥接这些人，留空则不限制
+ignore_msg_types = [3, 7, 10, 11, 13, 306, 501]   # 撤回/系统通知
+```
+
+## 配置项速查
+
+| 段 | 键 | 说明 |
+| --- | --- | --- |
+| `[onebot]` | `url` | AstrBot 反向 WS 地址 |
+| | `token` | 与 `ws_reverse_token` 一致 |
+| | `self_id` | 报给 AstrBot 的假 QQ 号，不要与真实号冲突 |
+| | `heartbeat` | 心跳秒数，0 关闭 |
+| `[bili]` | `poll_interval` | 轮询间隔，默认 3 秒，太小易触发风控 |
+| | `catchup_on_start` | `false` = 只转发启动后的新消息（推荐） |
+| | `send_min_gap` | 发送最小间隔，默认 1.5 秒 |
+| | `text_chunk_bytes` | 长文本切片阈值，B 站上限 2000 字节 |
+| | `msg_batch` | 单次拉取消息条数 |
+| `[bridge]` | `state_file` | 去重游标，重启不重发 |
+| | `mapping` / `allow_mids` | 见上 |
+
+所有配置都可用环境变量覆盖：`BILI_BRIDGE_<SECTION>_<KEY>`，例如
+`BILI_BRIDGE_BILI_SESSDATA`、`BILI_BRIDGE_ONEBOT_TOKEN`。
+
+## 常见错误码
+
+| code | 含义 | 处理 |
+| --- | --- | --- |
+| `21007` | 消息过长 | 调小 `text_chunk_bytes` |
+| `21015` | 账号未绑定手机号，禁止发私信 | 换有手机号的号 |
+| `21020` | 发送过于频繁 | 调大 `send_min_gap` |
+| `21026` | 不能给自己发消息 | 检查 `allow_mids` 是否把机器人自己写进去 |
+| `21047` | 对方未回复前最多发 1 条 | 等对方先回复 |
+| `25003` | 对方隐私设置禁止私信 | 对方改设置 |
+| HTTP `412` | CDN 拒绝匿名下载私信图片 | 桥已自动带 Cookie + `Referer: https://message.bilibili.com/`；仍失败则固定 `buvid3` |
+
+## 已知限制
+
+- **只有私信**，没有群、没有 @、没有撤回事件透传；
+- B 站对未回复会话有「最多发 1 条」限制，AI 主动搭话会被 `21047` 拦；
+- 图片上限约 20 MB，视频/语音不转发（`msg_type` 5/8 会被忽略）；
+- 轮询模型有 1~3 秒延迟，不是实时推送；
+- 长轮询会持续占用 B 站登录态，**建议用小号**，别用主号。
+
+## 安全提醒
+
+- `config.toml` 含完整登录 Cookie，等价于账号密码，务必 `chmod 600`，不要提交进 git；
+- 本工具不做任何加密，B 站私信即传输层，敏感内容别走这条路；
+- 桥接默认只桥接 `allow_mids` 里的人，**不要留空**在公开服务器上运行。
+
+## 目录结构
+
+```
+bili_onebot_bridge/
+├── __main__.py     # CLI 入口
+├── config.py       # 配置加载（tomllib + 环境变量覆盖）
+├── bili_client.py  # B 站私信 API：Wbi 签名、收发文本/图片、下载图片
+├── onebot.py       # OneBot v11 反向 WS 客户端 + 消息段编解码
+└── bridge.py       # 轮询循环、去重、双向转换
+scripts/
+├── run.sh            # 本地启停
+├── smoke_test.py     # B 站侧自检（登录 + 发文本 + 发图片）
+└── test_downstream.py # 模拟 AstrBot action，验证下行链路
+```

@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+config.toml
+bridge.env
+state.json
+state.json.tmp
+*.log

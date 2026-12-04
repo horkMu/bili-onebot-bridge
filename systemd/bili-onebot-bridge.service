@@ -1,0 +1,19 @@
+[Unit]
+Description=Bilibili DM <-> OneBot v11 bridge (AstrBot protocol side)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/bili-onebot-bridge
+Environment=PYTHONUNBUFFERED=1
+# 敏感项走环境变量，不写进配置文件
+EnvironmentFile=-/opt/bili-onebot-bridge/bridge.env
+ExecStart=/opt/bili-onebot-bridge/.venv/bin/python -m bili_onebot_bridge -c /opt/bili-onebot-bridge/config.toml
+Restart=always
+RestartSec=5
+StandardOutput=append:/var/log/bili-onebot-bridge.log
+StandardError=append:/var/log/bili-onebot-bridge.log
+
+[Install]
+WantedBy=multi-user.target

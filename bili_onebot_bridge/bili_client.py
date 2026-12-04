@@ -1,0 +1,469 @@
+"""B 站私信客户端：轮询收信 + Wbi 签名发信 + 图片上传/下载。
+
+接口来源：pskdje/bilibili-API-collect docs/message/private_msg.md
+关键约束（踩过的坑，不要改）：
+- 发消息端点在 api.vc.bilibili.com/web_im/v1/web_im/send_msg，
+  form 的 key 里带 []，urlencode 时不能转义 []，否则服务端解析不到
+- Referer/Origin 必须是 https://message.bilibili.com/，否则 412
+- 缺 buvid3/buvid4 指纹 Cookie 极易 412，启动时必须先 x/frontend/finger/spi
+- 私信 CDN 图片必须带 Cookie + Referer 下载，匿名请求返回 412
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+import time
+import urllib.parse
+import uuid
+from typing import Any
+
+import aiohttp
+
+API_BASE = "https://api.bilibili.com"
+VC_BASE = "https://api.vc.bilibili.com"
+MSG_REFERER = "https://message.bilibili.com/"
+NAV_URL = f"{API_BASE}/x/web-interface/nav"
+FINGER_URL = f"{API_BASE}/x/frontend/finger/spi"
+NEW_SESSIONS_URL = f"{VC_BASE}/session_svr/v1/session_svr/new_sessions"
+FETCH_MSGS_URL = f"{VC_BASE}/svr_sync/v1/svr_sync/fetch_session_msgs"
+SEND_MSG_URL = f"{VC_BASE}/web_im/v1/web_im/send_msg"
+UPLOAD_URL = f"{API_BASE}/x/dynamic/feed/draw/upload_bfs"
+UPDATE_ACK_URL = f"{VC_BASE}/session_svr/v1/session_svr/update_ack"
+
+# Wbi 混淆表
+_MIXIN_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+]
+
+# 官方推送 / 系统通知类 sender，默认忽略
+SYSTEM_SENDERS = {844424930131964, 844424930131965, 844424930131966}
+
+SEND_MSG_ERR = {
+    21007: "消息过长（上限 2000 字节）",
+    21015: "账号未绑定手机号，B 站禁止发私信",
+    21020: "发送频率过快",
+    21026: "不能给自己发消息",
+    21037: "图片格式不合法",
+    21046: "频率过高，需等 24 小时",
+    21047: "对方未回复/未关注，最多只能发 1 条",
+    25003: "对方隐私设置，禁止私信",
+    25005: "你已拉黑对方",
+}
+
+_BILI_IMAGE_HOST_SUFFIXES = (".hdslb.com", ".biliimg.com")
+
+
+class BiliError(RuntimeError):
+    def __init__(self, msg: str, code: int | None = None) -> None:
+        super().__init__(msg)
+        self.code = code
+
+
+def _mixin_key(orig: str) -> str:
+    return "".join(orig[i] for i in _MIXIN_TAB if i < len(orig))[:32]
+
+
+def _strip_special(s: str) -> str:
+    return re.sub(r"[!'()*]", "", s)
+
+
+class BiliClient:
+    """B 站私信收发客户端。"""
+
+    def __init__(
+        self,
+        sessdata: str,
+        bili_jct: str,
+        user_agent: str,
+        timeout: float = 20.0,
+        buvid3: str = "",
+        buvid4: str = "",
+        max_image_bytes: int = 20 * 1024 * 1024,
+    ) -> None:
+        if not sessdata:
+            raise ValueError("缺少 SESSDATA，无法登录 B 站")
+        self._sessdata = sessdata.strip()
+        self._bili_jct = (bili_jct or "").strip()
+        self._ua = user_agent
+        self._timeout = timeout
+        self._manual_buvid = {"buvid3": buvid3, "buvid4": buvid4}
+        self._manual_buvid = {k: v for k, v in self._manual_buvid.items() if v}
+        self._max_image = max_image_bytes
+
+        self.self_uid: int = 0
+        self.nickname: str = ""
+        self._dev_id = str(uuid.uuid4()).upper()
+        self._session: aiohttp.ClientSession | None = None
+        self._img_key = ""
+        self._sub_key = ""
+        self._wbi_at = 0.0
+        self._wbi_ttl = 6 * 3600
+        self._buvid_ready = False
+        self._send_lock = asyncio.Lock()
+        self._last_send = 0.0
+        self.send_min_gap = 1.5
+
+    # ---------------- 生命周期 ----------------
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            cookies = {"SESSDATA": self._sessdata}
+            if self._bili_jct:
+                cookies["bili_jct"] = self._bili_jct
+            cookies.update(self._manual_buvid)
+            self._session = aiohttp.ClientSession(
+                headers={
+                    "User-Agent": self._ua,
+                    "Referer": MSG_REFERER,
+                    "Origin": MSG_REFERER.rstrip("/"),
+                },
+                cookies=cookies,
+                timeout=aiohttp.ClientTimeout(total=self._timeout),
+                connector=aiohttp.TCPConnector(limit=20, ttl_dns_cache=300),
+            )
+        return self._session
+
+    async def close(self) -> None:
+        if self._session and not self._session.closed:
+            await self._session.close()
+
+    async def __aenter__(self) -> "BiliClient":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()
+
+    # ---------------- 初始化 ----------------
+    async def _ensure_buvid(self) -> None:
+        if self._buvid_ready:
+            return
+        s = await self._get_session()
+        if self._manual_buvid:
+            s.cookie_jar.update_cookies(self._manual_buvid)
+            self._buvid_ready = True
+            return
+        try:
+            async with s.get(FINGER_URL) as r:
+                d = await r.json(content_type=None)
+            data = (d or {}).get("data") or {}
+            cookies = {}
+            if data.get("b_3"):
+                cookies["buvid3"] = data["b_3"]
+            if data.get("b_4"):
+                cookies["buvid4"] = data["b_4"]
+            if cookies:
+                s.cookie_jar.update_cookies(cookies)
+            self._buvid_ready = True
+        except Exception:
+            self._buvid_ready = True  # 失败也放行，后续 412 会暴露
+
+    async def _ensure_wbi(self, force: bool = False) -> None:
+        if not force and self._img_key and (time.time() - self._wbi_at) < self._wbi_ttl:
+            return
+        s = await self._get_session()
+        async with s.get(NAV_URL) as r:
+            d = await r.json(content_type=None)
+        wbi = ((d or {}).get("data") or {}).get("wbi_img") or {}
+        img_url = wbi.get("img_url") or ""
+        sub_url = wbi.get("sub_url") or ""
+        if not img_url or not sub_url:
+            raise BiliError("获取 Wbi 密钥失败（nav 未返回 wbi_img）")
+        self._img_key = img_url.rsplit("/", 1)[-1].split(".")[0]
+        self._sub_key = sub_url.rsplit("/", 1)[-1].split(".")[0]
+        self._wbi_at = time.time()
+
+    async def login(self) -> dict[str, Any]:
+        """校验登录态并缓存 self_uid。"""
+        await self._ensure_buvid()
+        await self._ensure_wbi()
+        s = await self._get_session()
+        async with s.get(NAV_URL) as r:
+            d = await r.json(content_type=None)
+        data = (d or {}).get("data") or {}
+        if not data.get("isLogin"):
+            raise BiliError("SESSDATA 无效或已过期（nav 返回未登录）", -101)
+        self.self_uid = int(data.get("mid") or 0)
+        self.nickname = data.get("uname") or ""
+        return {"mid": self.self_uid, "uname": self.nickname}
+
+    # ---------------- 签名 ----------------
+    async def _signed_params(self, form: dict[str, Any]) -> dict[str, str]:
+        await self._ensure_wbi()
+        p = {k: str(v) for k, v in form.items()}
+        p["wts"] = str(int(time.time()))
+        clean = {k: _strip_special(v) for k, v in p.items()}
+        query = urllib.parse.urlencode(sorted(clean.items()))
+        p["w_rid"] = hashlib.md5((query + _mixin_key(self._img_key + self._sub_key)).encode()).hexdigest()
+        return p
+
+    # ---------------- 收信 ----------------
+    async def new_sessions(self, size: int = 20, session_type: int = 1) -> list[dict]:
+        s = await self._get_session()
+        params = {
+            "session_type": session_type,
+            "group_fold": 0,
+            "unfollow_fold": 0,
+            "sort_rule": 2,
+            "size": max(1, min(size, 100)),
+            "build": 0,
+            "mobi_app": "web",
+        }
+        async with s.get(NEW_SESSIONS_URL, params=params) as r:
+            d = await r.json(content_type=None)
+        if int((d or {}).get("code") or 0) != 0:
+            raise BiliError((d or {}).get("message") or "new_sessions 失败", (d or {}).get("code"))
+        data = (d.get("data") or {})
+        out = list(data.get("session_list") or [])
+        # 部分版本把新会话塞在 recent_session 里
+        for key in ("recent_session", "session_list"):
+            pass
+        return out
+
+    async def fetch_messages(
+        self, talker_id: int, size: int = 20, session_type: int = 1
+    ) -> list[dict]:
+        """拉某个会话的最近消息（返回原始 dict 列表）。"""
+        s = await self._get_session()
+        params = {
+            "talker_id": int(talker_id),
+            "session_type": session_type,
+            "size": max(1, min(size, 50)),
+            "sender_device_id": 1,
+            "build": 0,
+            "mobi_app": "web",
+        }
+        async with s.get(FETCH_MSGS_URL, params=params) as r:
+            d = await r.json(content_type=None)
+        if int((d or {}).get("code") or 0) != 0:
+            raise BiliError((d or {}).get("message") or "fetch_session_msgs 失败", (d or {}).get("code"))
+        return list(((d.get("data") or {}).get("messages") or []))
+
+    async def update_ack(self, talker_id: int, ack_seqno: int, session_type: int = 1) -> None:
+        """把会话已读游标推上去，避免 B 站端一直显示未读。"""
+        s = await self._get_session()
+        form = {
+            "talker_id": int(talker_id),
+            "session_type": session_type,
+            "ack_seqno": int(ack_seqno),
+            "csrf": self._bili_jct,
+            "csrf_token": self._bili_jct,
+            "build": 0,
+            "mobi_app": "web",
+        }
+        try:
+            await self._signed_post(UPDATE_ACK_URL, form)
+        except Exception:
+            pass  # 已读游标失败不影响主流程
+
+    # ---------------- 发信 ----------------
+    async def _signed_post(self, url: str, form: dict[str, Any]) -> dict:
+        """Wbi 签名后 POST；只有签名参数进 query，业务字段进 body。"""
+        s = await self._get_session()
+        params = await self._signed_params(form)
+        body = urllib.parse.urlencode(
+            {k: str(v) for k, v in form.items()}, quote_via=urllib.parse.quote, safe="[]"
+        )
+        async with s.post(
+            url,
+            params=params,
+            data=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        ) as r:
+            if r.status != 200:
+                text = ""
+                try:
+                    text = (await r.text())[:200]
+                except Exception:
+                    pass
+                raise BiliError(f"HTTP {r.status} -> {url} {text}")
+            return await r.json(content_type=None)
+
+    async def _throttle(self) -> None:
+        async with self._send_lock:
+            gap = self.send_min_gap - (time.time() - self._last_send)
+            if gap > 0:
+                await asyncio.sleep(gap)
+            self._last_send = time.time()
+
+    def _payload(self, receiver_id: int, msg_type: int, content: str) -> dict[str, Any]:
+        return {
+            "msg[sender_uid]": self.self_uid,
+            "msg[receiver_id]": int(receiver_id),
+            "msg[receiver_type]": 1,
+            "msg[msg_type]": msg_type,
+            "msg[msg_status]": 0,
+            "msg[dev_id]": self._dev_id,
+            "msg[timestamp]": int(time.time()),
+            "msg[new_face_version]": 1,
+            "msg[content]": content,
+            "csrf": self._bili_jct,
+            "csrf_token": self._bili_jct,
+            "build": 0,
+            "mobi_app": "web",
+        }
+
+    async def _send_once(self, receiver_id: int, msg_type: int, content: str) -> dict:
+        form = self._payload(receiver_id, msg_type, content)
+        for attempt in range(2):
+            try:
+                d = await self._signed_post(SEND_MSG_URL, form)
+            except BiliError as e:
+                if attempt == 0 and "412" in str(e):
+                    await self._ensure_wbi(force=True)
+                    await self._ensure_buvid()
+                    continue
+                raise
+            code = int((d or {}).get("code") or 0)
+            if code == 0:
+                return (d.get("data") or {})
+            if attempt == 0 and code in (-509, 412):
+                await asyncio.sleep(1.0)
+                continue
+            raise BiliError(SEND_MSG_ERR.get(code) or (d or {}).get("message") or f"code={code}", code)
+        raise BiliError("发送失败（重试后仍失败）")
+
+    async def send_text(self, receiver_id: int, text: str, chunk_bytes: int = 1800) -> list[int]:
+        """发文本私信，超长自动切片。返回每片对应的 msg_key 哈希列表长度。"""
+        text = (text or "").strip()
+        if not text:
+            return []
+        sent = 0
+        for part in _split_bytes(text, chunk_bytes):
+            await self._throttle()
+            data = await self._send_once(
+                receiver_id, 1, json.dumps({"content": part}, ensure_ascii=False)
+            )
+            sent += 1
+            _ = data
+        return [sent]
+
+    async def upload_image(self, image: bytes, filename: str = "image.png") -> dict:
+        """上传图片到 B 站，返回 {url,width,height}。"""
+        s = await self._get_session()
+        ext, ctype = _guess_image(image, filename)
+        form = aiohttp.FormData()
+        form.add_field("file_up", image, filename=filename or f"image.{ext}", content_type=ctype)
+        form.add_field("category", "daily")
+        form.add_field("csrf", self._bili_jct)
+        async with s.post(UPLOAD_URL, data=form) as r:
+            d = await r.json(content_type=None)
+        if int((d or {}).get("code") or 0) != 0:
+            raise BiliError((d or {}).get("message") or "图片上传失败", (d or {}).get("code"))
+        data = d.get("data") or {}
+        if not data.get("image_url"):
+            raise BiliError("图片上传返回缺少 image_url")
+        # B 站回包常给 http://，客户端渲染统一走 https 更稳
+        data["image_url"] = data["image_url"].replace("http://", "https://", 1)
+        return data
+
+    async def send_image(self, receiver_id: int, image: bytes) -> None:
+        info = await self.upload_image(image)
+        content = json.dumps(
+            {
+                "url": info["image_url"],
+                "height": info.get("image_height"),
+                "width": info.get("image_width"),
+                "imageType": _guess_image(image)[0],
+                "original": 1,
+                "size": round(len(image) / 1024, 2),
+            },
+            ensure_ascii=False,
+        )
+        await self._throttle()
+        await self._send_once(receiver_id, 2, content)
+
+    async def download_image(self, url: str) -> bytes | None:
+        """带认证头下载私信图片（不这么干 CDN 会 412）。"""
+        if not _is_trusted_image(url):
+            return None
+        s = await self._get_session()
+        for attempt in range(2):
+            async with s.get(url) as r:
+                if r.status == 200:
+                    data = await r.read()
+                    if len(data) > self._max_image:
+                        return None
+                    return data
+                if r.status == 412 and attempt == 0:
+                    self._buvid_ready = False
+                    await self._ensure_buvid()
+                    continue
+                return None
+        return None
+
+
+# ---------------- 工具函数 ----------------
+def _split_bytes(text: str, limit: int) -> list[str]:
+    """按 UTF-8 字节数切片，尽量在换行/句末断开。"""
+    if len(text.encode("utf-8")) <= limit:
+        return [text]
+    parts: list[str] = []
+    buf: list[str] = []
+    size = 0
+    for ch in text:
+        b = len(ch.encode("utf-8"))
+        if size + b > limit and buf:
+            parts.append("".join(buf))
+            buf, size = [], 0
+        buf.append(ch)
+        size += b
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
+def _guess_image(image: bytes, filename: str = "") -> tuple[str, str]:
+    if image[:3] == b"\xff\xd8\xff":
+        return "jpg", "image/jpeg"
+    if image[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png", "image/png"
+    if image[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif", "image/gif"
+    if image[:4] == b"RIFF" and image[8:12] == b"WEBP":
+        return "webp", "image/webp"
+    if filename.lower().endswith((".jpg", ".jpeg")):
+        return "jpg", "image/jpeg"
+    if filename.lower().endswith(".png"):
+        return "png", "image/png"
+    return "png", "image/png"
+
+
+def _is_trusted_image(url: str) -> bool:
+    try:
+        u = urllib.parse.urlsplit(url)
+        host = (u.hostname or "").lower()
+        return u.scheme == "https" and any(host.endswith(s) for s in _BILI_IMAGE_HOST_SUFFIXES)
+    except Exception:
+        return False
+
+
+def parse_incoming(raw: dict) -> dict | None:
+    """把 B 站原始消息归一化成 {type, text|url, sender, ts, seqno}。"""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        body = json.loads(raw.get("content") or "{}")
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    mt = int(raw.get("msg_type") or 0)
+    ts = int(raw.get("timestamp") or 0)
+    sender = int(raw.get("sender_uid") or 0)
+    seqno = int(raw.get("msg_seqno") or 0)
+    msg_key = int(raw.get("msg_key") or 0)
+    base = {"msg_type": mt, "sender": sender, "ts": ts, "seqno": seqno, "msg_key": msg_key}
+    if mt == 1:
+        text = body.get("content") or ""
+        if not isinstance(text, str):
+            text = str(text)
+        return {**base, "kind": "text", "text": text}
+    if mt == 2:
+        url = body.get("url") or ""
+        return {**base, "kind": "image", "url": url if isinstance(url, str) else ""}
+    return {**base, "kind": "other", "text": str(body.get("content") or body.get("title") or "")}
