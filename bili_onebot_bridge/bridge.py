@@ -271,12 +271,25 @@ class Bridge:
                 continue
             await self._relay_to_onebot(talker, item, items)
 
+    @staticmethod
+    def _fmt_ts(ts: int) -> str:
+        """把秒级时间戳格式化成本地时间；0 或异常值返回空串。"""
+        if not ts:
+            return ""
+        try:
+            return time.strftime("%m-%d %H:%M", time.localtime(ts))
+        except (OSError, ValueError, OverflowError):
+            return ""
+
     def _build_context(self, item: dict, history: list[dict]) -> str:
         """把当前消息之前的若干条私信整理成一段上下文。
 
         AstrBot 自己会维护会话历史，但桥重启、换平台、或者用户在两端交替
         发言时，它看到的上下文会断。这里在每条新私信前补一小段近文，
         让模型不至于"失忆"。条数由 bridge.context_size 控制，0 为关闭。
+
+        每条带上发送时间，块首带上"现在"——模型据此能判断"这个梗是三小时前
+        说的还是昨天的"，也能答"我们昨天聊到哪了"这类问题。
         """
         size = int(self.cfg.bridge.context_size or 0)
         if size <= 0 or not history:
@@ -297,9 +310,12 @@ class Bridge:
                 body = (x.get("text") or "").strip().replace("\n", " ")
             if not body:
                 continue
-            # 以接收方（B 站主人）为"我"，以机器人账号为"你"
-            who = "你" if sender == self.bili.self_uid else "我"
-            lines.append(f"{who}: {body[:200]}")
+            # 站在模型（机器人账号）的视角：自己发的是"我"，对面发的是"你"
+            me = self.bili.self_uid
+            who = "我" if (me and sender == me) else "你"
+            stamp = self._fmt_ts(int(x.get("ts") or 0))
+            head = f"[{stamp}] " if stamp else ""
+            lines.append(f"{head}{who}: {body[:200]}")
         if not lines:
             return ""
         text = "\n".join(lines)
@@ -309,8 +325,10 @@ class Bridge:
             nl = text.find("\n")
             if nl > 0:
                 text = text[nl + 1 :]
+        now = time.strftime("%m-%d %H:%M", time.localtime())
         return (
-            "[以下是本会话最近的私信记录，仅作上下文参考，不要重复回应]\n"
+            f"[以下是本会话最近的私信记录，当前时间 {now}，"
+            "行首方括号是各条消息的发送时间，仅作上下文参考，不要重复回应]\n"
             f"{text}\n[/上下文]"
         )
 
