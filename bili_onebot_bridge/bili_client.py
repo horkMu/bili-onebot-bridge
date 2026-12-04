@@ -328,19 +328,24 @@ class BiliClient:
         raise BiliError("发送失败（重试后仍失败）")
 
     async def send_text(self, receiver_id: int, text: str, chunk_bytes: int = 1800) -> list[int]:
-        """发文本私信，超长自动切片。返回每片对应的 msg_key 哈希列表长度。"""
+        """发文本私信，超长自动切片。返回每片的 msg_key 列表。
+
+        msg_key 是判断"这条是我自己发的"的唯一可靠依据 —— 上下文里靠它
+        把桥自己发的话和别的客户端发的区分开。
+        """
         text = (text or "").strip()
         if not text:
             return []
-        sent = 0
+        keys: list[int] = []
         for part in _split_bytes(text, chunk_bytes):
             await self._throttle()
             data = await self._send_once(
                 receiver_id, 1, json.dumps({"content": part}, ensure_ascii=False)
             )
-            sent += 1
-            _ = data
-        return [sent]
+            key = int((data or {}).get("msg_key") or 0)
+            if key:
+                keys.append(key)
+        return keys
 
     async def upload_image(self, image: bytes, filename: str = "image.png") -> dict:
         """上传图片到 B 站，返回 {url,width,height}。"""
@@ -361,7 +366,8 @@ class BiliClient:
         data["image_url"] = data["image_url"].replace("http://", "https://", 1)
         return data
 
-    async def send_image(self, receiver_id: int, image: bytes) -> None:
+    async def send_image(self, receiver_id: int, image: bytes) -> int:
+        """发图片私信，返回 msg_key（拿不到则为 0）。"""
         info = await self.upload_image(image)
         content = json.dumps(
             {
@@ -375,7 +381,8 @@ class BiliClient:
             ensure_ascii=False,
         )
         await self._throttle()
-        await self._send_once(receiver_id, 2, content)
+        data = await self._send_once(receiver_id, 2, content)
+        return int((data or {}).get("msg_key") or 0)
 
     async def download_image(self, url: str) -> bytes | None:
         """带认证头下载私信图片（不这么干 CDN 会 412）。"""

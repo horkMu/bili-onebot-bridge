@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
+import datetime
 import json
 import logging
 import os
@@ -123,6 +125,10 @@ class Bridge:
         # B 站 mid -> OneBot user_id；以及反向表
         self._up = dict(cfg.bridge.mapping)
         self._down = {v: k for k, v in cfg.bridge.mapping.items()}
+
+        # 本进程发出去的 msg_key，用来在上下文里区分"我说的"和"同账号别的
+        # 来源说的"。只放内存：重启后旧消息本来也多半落在时间窗之外了。
+        self._sent_keys: dict[int, collections.deque[int]] = {}
 
         self.onebot = OneBotReverseClient(
             url=cfg.onebot.url,
@@ -271,17 +277,47 @@ class Bridge:
                 continue
             await self._relay_to_onebot(talker, item, items)
 
+    def _note_sent(self, talker: int, keys: Any) -> None:
+        """记下本进程刚发出去的 msg_key。
+
+        判断"这条是不是我说的"不能靠 sender 或时间：同一个 B 站账号可能
+        同时被脚本、网页端、别的客户端用着，sender 全是自己。只有发送返回值
+        里的 msg_key 是唯一可靠的指纹。
+        """
+        if not talker or not keys:
+            return
+        dq = self._sent_keys.get(talker)
+        if dq is None:
+            dq = collections.deque(maxlen=128)
+            self._sent_keys[talker] = dq
+        for k in keys:
+            try:
+                v = int(k or 0)
+            except (TypeError, ValueError):
+                continue
+            if v:
+                dq.append(v)
+
     def _slice_context(
-        self, history: list[dict], pos: int, size: int, item: dict
+        self,
+        talker: int,
+        history: list[dict],
+        pos: int,
+        size: int,
+        item: dict,
     ) -> list[dict]:
         """从历史里切出要当前文的那几条。
 
-        两道闸门，先时间后条数：
+        三道闸门，顺序是时间 -> 自身条数 -> 总条数：
+
         1. `context_window_minutes` 丢掉太旧的 —— 隔三天再聊，把三天前的
            对话灌进去只会让模型接着旧话题走；
-        2. 再按 `context_size` 取最近 N 条。
-        顺序不能反：先截条数会让"最近 6 条都在时间窗外"时留下空上下文，
-        虽然结果一样，但先按时间过滤语义更直白、也不会白占配额。
+        2. `context_self_size` 限制"我"说的话占几条。桥把模型回复发到 B 站后，
+           下一轮轮询又会把它拉回来，如果不限制，模型会看到自己刚说过的话，
+           然后顺着重复一遍。给 1~2 条做锚点就够，AstrBot 自己有完整历史；
+        3. 最后按 `context_size` 取最近 N 条。
+
+        顺序不能反：先截条数会让"最近 6 条全是我自己发的"把对方的发言挤掉。
         """
         pool = history[:pos]
         window = int(self.cfg.bridge.context_window_minutes or 0)
@@ -290,27 +326,87 @@ class Bridge:
             base = int(item.get("ts") or 0) or int(time.time())
             floor = base - window * 60
             pool = [x for x in pool if int(x.get("ts") or 0) >= floor]
+
+        self_size = int(self.cfg.bridge.context_self_size)
+        if self_size >= 0:
+            me = self.bili.self_uid
+            kept: list[dict] = []
+            mine = 0
+            for x in reversed(pool):
+                if me and int(x.get("sender") or 0) == me:
+                    if mine >= self_size:
+                        continue
+                    mine += 1
+                kept.append(x)
+            kept.reverse()
+            pool = kept
+
         return pool[-size:]
 
-    @staticmethod
-    def _fmt_ts(ts: int) -> str:
-        """把秒级时间戳格式化成本地时间；0 或异常值返回空串。"""
+    # 本机时区后缀，形如 " +08:00"；算一次就够
+    _tz_suffix: str = ""
+
+    @classmethod
+    def _init_tz(cls) -> None:
+        if cls._tz_suffix:
+            return
+        try:
+            off = datetime.datetime.now().astimezone().utcoffset()
+        except Exception:
+            off = None
+        if off is None:
+            cls._tz_suffix = ""
+            return
+        total = int(off.total_seconds())
+        sign = "+" if total >= 0 else "-"
+        hours, rem = divmod(abs(total), 3600)
+        cls._tz_suffix = f" {sign}{hours:02d}:{rem // 60:02d}"
+
+    @classmethod
+    def _fmt_ts(cls, ts: int) -> str:
+        """格式化成 `2026-12-05 00:29 +08:00`；跨年、跨时区都不歧义。
+
+        ts 为 0 或异常值返回空串，让调用方省略时间前缀而不是写一个假时间。
+        """
         if not ts:
             return ""
+        cls._init_tz()
         try:
-            return time.strftime("%m-%d %H:%M", time.localtime(ts))
+            return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) + cls._tz_suffix
         except (OSError, ValueError, OverflowError):
             return ""
 
-    def _build_context(self, item: dict, history: list[dict]) -> str:
+    @staticmethod
+    def _image_ref(x: dict, limit: int = 90) -> str:
+        """图片在上下文里不能只是个 `[图片]`。
+
+        模型需要知道"这儿曾经有一张图"，而且要能在需要时回去看。
+        带上去掉 query 的 URL，B 站图片地址里的 query 是签名参数，
+        保留会对模型造成噪音，丢掉不影响人和模型定位。
+        """
+        url = str(x.get("url") or "")
+        if not url:
+            return "[图片]"
+        clean = url.split("?", 1)[0]
+        if len(clean) > limit:
+            clean = clean[:limit] + "…"
+        return f"[图片 {clean}]"
+
+    def _build_context(self, talker: int, item: dict, history: list[dict]) -> str:
         """把当前消息之前的若干条私信整理成一段上下文。
 
         AstrBot 自己会维护会话历史，但桥重启、换平台、或者用户在两端交替
         发言时，它看到的上下文会断。这里在每条新私信前补一小段近文，
         让模型不至于"失忆"。条数由 bridge.context_size 控制，0 为关闭。
 
-        每条带上发送时间，块首带上"现在"——模型据此能判断"这个梗是三小时前
-        说的还是昨天的"，也能答"我们昨天聊到哪了"这类问题。
+        每条带发送时间和身份标签，块首带"现在"。身份标签区分三种：
+        - `你`    ：对方（B 站主人）说的话
+        - `我`    ：桥（模型）自己刚通过本进程发出去的
+        - `我[其他终端]`：同一个 B 站账号发的，但本进程没发过 —— 脚本、
+                    网页端、别的客户端，或桥重启前的历史
+
+        第三种必须单独标出来。把它混进「我」，模型会以为自己说过脚本
+        的输出，然后在那个错误前提上继续推理。
         """
         size = int(self.cfg.bridge.context_size or 0)
         if size <= 0 or not history:
@@ -321,35 +417,53 @@ class Bridge:
             if _msg_key(x) == key:
                 pos = i
                 break
-        ctx = self._slice_context(history, pos, size, item)
+        ctx = self._slice_context(talker, history, pos, size, item)
+        me = self.bili.self_uid
+        sent_keys = self._sent_keys.get(talker) or ()
         lines: list[str] = []
         for x in ctx:
             sender = int(x.get("sender") or 0)
             if int(x.get("msg_type") or 0) == 2 or x.get("kind") == "image":
-                body = "[图片]"
+                body = self._image_ref(x)
             else:
                 body = (x.get("text") or "").strip().replace("\n", " ")
             if not body:
                 continue
-            # 站在模型（机器人账号）的视角：自己发的是"我"，对面发的是"你"
-            me = self.bili.self_uid
-            who = "我" if (me and sender == me) else "你"
+            if me and sender == me:
+                mk = int(x.get("msg_key") or 0)
+                who = "我" if mk and mk in sent_keys else "我[其他终端]"
+            else:
+                who = "你"
             stamp = self._fmt_ts(int(x.get("ts") or 0))
             head = f"[{stamp}] " if stamp else ""
             lines.append(f"{head}{who}: {body[:200]}")
         if not lines:
             return ""
-        text = "\n".join(lines)
+
         limit = int(self.cfg.bridge.context_max_chars or 0)
-        if limit and len(text) > limit:
-            text = text[-limit:]
-            nl = text.find("\n")
-            if nl > 0:
-                text = text[nl + 1 :]
-        now = time.strftime("%m-%d %H:%M", time.localtime())
+        truncated = False
+        if limit and sum(len(s) + 1 for s in lines) > limit:
+            # 按整行丢，不切句子。切半句会让模型分不清"话说完了"和"被截断了"
+            kept: list[str] = []
+            total = 0
+            for line in reversed(lines):
+                if total + len(line) + 1 > limit and kept:
+                    truncated = True
+                    break
+                kept.append(line)
+                total += len(line) + 1
+            kept.reverse()
+            lines = kept
+
+        text = "\n".join(lines)
+        if truncated:
+            text = "…[更早的记录因长度限制已省略]\n" + text
+
+        now = self._fmt_ts(int(time.time()))
         return (
             f"[以下是本会话最近的私信记录，当前时间 {now}，"
-            "行首方括号是各条消息的发送时间，仅作上下文参考，不要重复回应]\n"
+            "`你`=对方，`我`=你自己，`我[其他终端]`=同一账号的其他来源"
+            "（不是你说的），仅作参考，不要重复回应]\n"
             f"{text}\n[/上下文]"
         )
 
@@ -360,7 +474,7 @@ class Bridge:
         kind = item.get("kind")
         segments: list[dict] = []
 
-        ctx = self._build_context(item, history or [])
+        ctx = self._build_context(talker, item, history or [])
         if ctx:
             segments.append(seg_text(ctx + "\n\n"))
 
@@ -468,9 +582,10 @@ class Bridge:
             text = "".join(buffer).strip()
             buffer.clear()
             if text:
-                await self.bili.send_text(
+                keys = await self.bili.send_text(
                     talker, text, chunk_bytes=self.cfg.bili.text_chunk_bytes
                 )
+                self._note_sent(talker, keys)
                 sent_text = True
 
         for seg in segments:
@@ -484,7 +599,8 @@ class Bridge:
                 if not raw:
                     buffer.append("[图片发送失败]")
                     continue
-                await self.bili.send_image(talker, raw)
+                key = await self.bili.send_image(talker, raw)
+                self._note_sent(talker, [key])
                 sent_image = True
             elif t in ("at", "reply", "face", "record", "video", "file"):
                 continue  # B 站私信不支持，静默跳过
