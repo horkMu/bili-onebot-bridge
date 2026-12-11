@@ -8,6 +8,27 @@
 
 QQ 风控把协议端踢下线时，AstrBot 的 `aiocqhttp` 适配器会永久失联。本桥接把同一条 `aiocqhttp` 通道换个承载层（B 站私信），AstrBot 的插件、会话历史、人格配置、白名单全部照常工作。
 
+## 和同类项目的关系
+
+QQ 侧的协议端已经很成熟，本项目不重复造它们：
+
+| 项目 | 承载层 | 协议 | 与本项目 |
+|---|---|---|---|
+| [NapCat](https://github.com/NapNeko/NapCatQQ) | QQ | OneBot v11 | 不竞争，互补 |
+| [Lagrange](https://github.com/LagrangeDev/Lagrange.Core) | QQ | OneBot v11 | 不竞争，互补 |
+| [go-cqhttp](https://github.com/Mrs4s/go-cqhttp) | QQ | OneBot v11 | 已归档 |
+| AstrBot 的 B 站适配插件 | B 站私信 | **AstrBot 内部事件** | 形态不同 |
+
+关键差别在最后一行：B 站侧现有方案都是**直接内嵌进 AstrBot 的适配插件**，消息在 AstrBot 进程内转一圈，换不了客户端。本项目把承载层做成**独立 OneBot v11 协议端**，因此：
+
+- AstrBot 不用装任何 B 站插件，用自带的 `aiocqhttp` 就行；
+- 同一套机器人逻辑可以在 QQ 协议端和 B 站之间切换，只改 `onebot.url`；
+- 协议端崩溃不影响 AstrBot 主进程。
+
+**它不是 NapCat 的替代品**：QQ 掉线时用 B 站私信兜底，这是两条腿，不是二选一。
+
+> **风险声明**：B 站没有公开的机器人 API，本项目通过模拟网页端会话收发私信。接口可能随时变更，账号也可能因异常调用受限。**请使用小号**，不要拿主号或已实名的账号承担这个风险。
+
 ## 架构
 
 ```
@@ -24,6 +45,13 @@ QQ 风控把协议端踢下线时，AstrBot 的 `aiocqhttp` 适配器会永久�
 
 - **上行**：轮询 `new_sessions` / `fetch_session_msgs`，把新消息包装成 OneBot `post_type=message, message_type=private` 事件推给 AstrBot；
 - **下行**：接收 AstrBot 的 `send_private_msg` action，调 B 站 `send_msg` 接口发出去。
+
+## 环境要求
+
+- **Python 3.11+**（用到标准库 `tomllib`，不依赖 pyyaml）
+- 运行时依赖只有 `aiohttp` 和 `websockets`，见 `requirements.txt`
+- 一个能登录 B 站网页版的账号 —— **强烈建议用小号**
+- 一个 OneBot v11 客户端（AstrBot / NoneBot2 / Koishi 都可以）
 
 ## 快速开始
 
@@ -287,3 +315,9 @@ scripts/
 ├── smoke_test.py     # B 站侧自检（登录 + 发文本 + 发图片）
 └── test_downstream.py # 模拟 AstrBot action，验证下行链路
 ```
+
+## License
+
+MIT，见 [LICENSE](LICENSE)。
+
+本项目与哔哩哔哩无隶属关系，使用前请阅读文中的风险声明。
