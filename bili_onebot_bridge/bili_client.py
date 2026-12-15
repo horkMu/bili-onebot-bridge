@@ -557,6 +557,94 @@ def _is_trusted_image(url: str) -> bool:
         return False
 
 
+# B 站私信分享卡片（msg_type=7）的 source 枚举，见 bilibili-API-collect
+# docs/message/private_msg_content.md。
+_SHARE_SOURCE_LABELS = {
+    1: "小视频",
+    2: "相簿",
+    3: "文字",
+    4: "直播",
+    5: "视频",
+    6: "专栏",
+    7: "番剧",
+    8: "音乐",
+    9: "动画",
+    10: "图片",
+    11: "动态",
+    16: "番剧",
+    17: "番剧",
+}
+# 没有 url 字段时按 source + id 拼出的兜底链接（5 有 bvid 时优先 bvid）
+_SHARE_SOURCE_URLS = {
+    2: "https://h.bilibili.com/{id}",
+    4: "https://live.bilibili.com/{id}",
+    5: "https://www.bilibili.com/video/av{id}",
+    6: "https://www.bilibili.com/read/cv{id}",
+    7: "https://www.bilibili.com/bangumi/play/ss{id}",
+    8: "https://www.bilibili.com/audio/au{id}",
+    9: "https://www.bilibili.com/video/av{id}",
+    11: "https://t.bilibili.com/{id}",
+    16: "https://www.bilibili.com/bangumi/play/ep{id}",
+    17: "https://www.bilibili.com/bangumi/play/ep{id}",
+}
+
+
+def _clean_text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _share_card_text(body: dict, msg_type: int) -> str:
+    """把分享卡片（msg_type=7 分享 / 14 分享其他内容）转成带链接的文本。
+
+    msg_type=7 的 content 形如
+      {"author": "UP主", "id": 123, "source": 5, "bvid": "BV...", "title": "...", ...}
+    msg_type=14 的 content 形如
+      {"author": "...", "source": "直播", "title": "...", "url": "..."}
+    """
+    title = _clean_text(body.get("title")) or _clean_text(body.get("headline"))
+    author = _clean_text(body.get("author"))
+    desc = _clean_text(body.get("desc"))
+    url = _clean_text(body.get("url")) or _clean_text(body.get("jump_url"))
+    if url.startswith("//"):
+        url = "https:" + url
+
+    if msg_type == 7:
+        try:
+            source = int(body.get("source") or 0)
+        except (TypeError, ValueError):
+            source = 0
+        label = _SHARE_SOURCE_LABELS.get(source, "分享")
+        if source == 16:
+            label = _clean_text(body.get("source_desc")) or label
+        if not url and source == 5:
+            bvid = _clean_text(body.get("bvid"))
+            if bvid:
+                url = f"https://www.bilibili.com/video/{bvid}"
+        if not url and source in _SHARE_SOURCE_URLS:
+            raw_id = body.get("id")
+            sid = str(raw_id).strip() if isinstance(raw_id, (int, str)) else ""
+            if sid:
+                url = _SHARE_SOURCE_URLS[source].format(id=sid)
+    else:
+        label = _clean_text(body.get("source")) or "分享"
+
+    if not (title or author or desc or url):
+        return ""
+    head = f"[B站{label}]"
+    if title and author:
+        head += f" {title} — {author}"
+    elif title:
+        head += f" {title}"
+    elif author:
+        head += f" {author}"
+    lines = [head]
+    if desc and desc != title:
+        lines.append(desc)
+    if url:
+        lines.append(url)
+    return "\n".join(lines)
+
+
 def parse_incoming(raw: dict) -> dict | None:
     """把 B 站原始消息归一化成 {type, text|url, sender, ts, seqno}。"""
     if not isinstance(raw, dict):
@@ -581,4 +669,9 @@ def parse_incoming(raw: dict) -> dict | None:
     if mt == 2:
         url = body.get("url") or ""
         return {**base, "kind": "image", "url": url if isinstance(url, str) else ""}
+    if mt in (7, 14):
+        # 分享卡片：主动转发视频/专栏/直播等，content 是结构化卡片而非文本
+        text = _share_card_text(body, mt)
+        if text:
+            return {**base, "kind": "text", "text": text}
     return {**base, "kind": "other", "text": str(body.get("content") or body.get("title") or "")}

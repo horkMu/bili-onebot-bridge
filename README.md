@@ -88,7 +88,10 @@ journalctl -u bili-onebot-bridge -f
 
 - **只有私信**，没有群、没有 @、没有撤回事件透传；
 - B 站对未回复会话有「最多发 1 条」限制，AI 主动搭话会被 `21047` 拦；
-- 图片上限约 20 MB，视频/语音不转发（`msg_type` 5/8 会被忽略）；
+- 图片上限约 20 MB，视频/语音文件不转发（`msg_type` 5/8 会被忽略）；
+- 分享卡片（`msg_type=7/14`，主动转发的视频/专栏/直播等）只转成「标题 + 链接」文本，
+  不下载封面和视频；旧配置若把 7 留在 `ignore_msg_types` 里会被跳过（日志会打一次警告），
+  请从 `ignore_msg_types` 删掉 7；
 - 轮询模型有 1~3 秒延迟，不是实时推送；
 - 长轮询会持续占用 B 站登录态，**建议用小号**，别用主号。
 
@@ -112,6 +115,8 @@ scripts/
 ├── run.sh            # 本地启停
 ├── smoke_test.py     # B 站侧自检（登录 + 发文本 + 发图片）
 └── test_downstream.py # 模拟 AstrBot action，验证下行链路
+tests/
+└── test_parse_incoming.py # 分享卡片（msg_type 7/14）等上行消息解析的离线单测
 docs/                 # 接入、上下文、配置参考
 ```
 

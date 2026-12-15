@@ -129,6 +129,8 @@ class Bridge:
         # 本进程发出去的 msg_key，用来在上下文里区分"我说的"和"同账号别的
         # 来源说的"。只放内存：重启后旧消息本来也多半落在时间窗之外了。
         self._sent_keys: dict[int, collections.deque[int]] = {}
+        # 升级后旧配置若仍把 7/14 放在 ignore_msg_types 里，提醒一次
+        self._share_ignore_warned = False
 
         self.onebot = OneBotReverseClient(
             url=cfg.onebot.url,
@@ -274,6 +276,13 @@ class Bridge:
                 log.info("跳过非白名单 UID %s 的消息（会话 %s）", sender, talker)
                 continue
             if item["msg_type"] in self.cfg.bridge.ignore_msg_types:
+                if item["msg_type"] in (7, 14) and not self._share_ignore_warned:
+                    self._share_ignore_warned = True
+                    log.warning(
+                        "msg_type=%s 是 B 站分享消息（视频/专栏/直播等），当前被 "
+                        "ignore_msg_types 忽略；如需桥接请把它从配置里移除",
+                        item["msg_type"],
+                    )
                 continue
             await self._relay_to_onebot(talker, item, items)
 
