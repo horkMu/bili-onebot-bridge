@@ -92,8 +92,10 @@ class BridgeConfig:
     # 允许桥接的 B 站 mid 白名单；为空表示不限制。
     # 会话层（talker）和发送者层（sender）各校验一次。
     allow_mids: list[int] = field(default_factory=list)
-    # 忽略的 msg_type（1=文字 2=图片 5=表情 6=分享 ...）
-    ignore_msg_types: list[int] = field(default_factory=lambda: [3, 7, 10, 11, 13, 306, 501])
+    # 忽略的 msg_type（1=文字 2=图片 7=分享卡片 14=分享其他内容 5=撤回）
+    # 旧默认把 7 当成撤回忽略了，实际 7 是分享消息（视频/专栏/直播等），
+    # 要桥接主动转发的内容就不要把它放进这里。
+    ignore_msg_types: list[int] = field(default_factory=lambda: [3, 5, 10, 11, 13, 306, 501])
     # 每条新私信前置的上下文条数（0 = 关闭）
     context_size: int = 6
     # 上下文只取最近 N 分钟内的消息（0 = 不限时间，只按条数）
