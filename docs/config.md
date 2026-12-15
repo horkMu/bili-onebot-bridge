@@ -11,7 +11,7 @@
 enable = true
 host = "127.0.0.1"   # 默认只听回环，公网访问请套反代 + HTTPS
 port = 6200
-token = ""           # 访问令牌，留空则不校验（仅限本机可信时）
+token = ""           # 只有监听回环地址时才可留空
 log_lines = 300
 ```
 
@@ -19,7 +19,7 @@ log_lines = 300
 
 - 看运行状态：OneBot 是否连上、B 站账号、映射数、白名单数、运行时长（每 5 秒刷新）；
 - 改配置并**热应用**：SESSDATA、轮询间隔、`context_size`、`allow_mids`、UID 映射、日志级别等；
-  只有 `onebot.url` / `onebot.token` / `onebot.self_id` / `bridge.state_file` 改完需要重启；
+  `onebot.url`、`onebot.token`、`onebot.self_id`、`bridge.state_file` 和 WebUI 的监听地址或端口改完需要重启；
 - 看日志：优先读 `bridge.log` 尾部，没有该文件时自动退回 `journalctl -u bili-onebot-bridge`。
 
 两处安全设计：
@@ -47,6 +47,8 @@ ssh -N -p 2026 -L 6200:127.0.0.1:6200 root@YOUR_SERVER
 | | `catchup_on_start` | `false` = 只转发启动后的新消息（推荐） |
 | | `send_min_gap` | 发送最小间隔，默认 1.5 秒 |
 | | `text_chunk_bytes` | 长文本切片阈值，B 站上限 2000 字节 |
+| | `max_image_bytes` | 单张图片字节上限 |
+| | `local_image_root` | OneBot 本地图片目录，默认关闭。相对目录以配置文件所在目录为基准。图片相对路径以该图片目录为基准 |
 | | `msg_batch` | 单次拉取消息条数 |
 | `[bridge]` | `state_file` | 去重游标，重启不重发 |
 | | `context_size` | 每条新消息附带的历史条数，0 = 关闭 |
@@ -56,7 +58,7 @@ ssh -N -p 2026 -L 6200:127.0.0.1:6200 root@YOUR_SERVER
 | | `mapping` / `allow_mids` | 见 [接入配置](setup.md) |
 | `[webui]` | `enable` | 是否启动内置配置页 |
 | | `host` / `port` | 监听地址，默认 `127.0.0.1:6200` |
-| | `token` | 访问令牌，留空不校验 |
+| | `token` | 访问令牌，监听非回环地址时必填 |
 | | `log_lines` | 日志页默认回显行数 |
 
 所有配置都可用环境变量覆盖：`BILI_BRIDGE_<SECTION>_<KEY>`，例如

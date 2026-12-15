@@ -54,8 +54,8 @@ async def _async_main(cfg: Config, check_only: bool, enable_webui: bool) -> int:
         webui = WebUI(cfg, reload_cb=bridge.reload_config, status_cb=_status_provider(bridge))
         try:
             await webui.start()
-        except OSError as e:
-            # 端口被占不该拖垮桥本身，只是少了配置页
+        except (OSError, ValueError) as e:
+            await webui.close()
             print(f"警告：配置页启动失败（{e}），桥继续运行", file=sys.stderr)
             webui = None
 

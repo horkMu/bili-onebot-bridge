@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import json
 import logging
 import subprocess
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable, Awaitable
+from urllib.parse import urlsplit
 
 from aiohttp import web
 
@@ -305,6 +308,15 @@ def _parse_int_list(text: Any) -> list[int]:
     return out
 
 
+def _is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class WebUI:
     """配置页服务器。持有 Bridge 引用以便保存后热应用。"""
 
@@ -319,25 +331,42 @@ class WebUI:
         self._status_cb = status_cb
         self._runner: web.AppRunner | None = None
         self._port: int = cfg.webui.port
+        self._host: str = cfg.webui.host
+        self._config_lock = asyncio.Lock()
 
     # ---------------- 鉴权 ----------------
     def _check(self, request: web.Request) -> bool:
         expect = (self.cfg.webui.token or "").strip()
         if not expect:
-            return True
+            if not _is_loopback(self._host):
+                return False
+            try:
+                host = urlsplit(f"//{request.host}")
+                if host.username is not None or not _is_loopback(host.hostname or ""):
+                    return False
+            except ValueError:
+                return False
+            origin = request.headers.get("Origin")
+            return (
+                request.headers.get("Sec-Fetch-Site") != "cross-site"
+                and (origin is None or origin.lower() == f"http://{request.host.lower()}")
+            )
         got = (
             request.headers.get("X-Token")
             or request.query.get("token")
             or ""
         ).strip()
-        return hmac.compare_digest(expect, got)
+        return hmac.compare_digest(expect.encode("utf-8"), got.encode("utf-8"))
 
     @web.middleware
     async def _auth_mw(self, request: web.Request, handler):
         if request.path.startswith("/api/") or request.path == "/":
             if not self._check(request):
                 return web.json_response({"error": "token 无效"}, status=401)
-        return await handler(request)
+        response = await handler(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
 
     # ---------------- 路由 ----------------
     async def _index(self, request: web.Request) -> web.Response:
@@ -396,8 +425,19 @@ class WebUI:
             payload = await request.json()
         except Exception:
             return web.json_response({"error": "请求体不是合法 JSON"}, status=400)
+        if not isinstance(payload, dict) or any(
+            key in payload and not isinstance(payload[key], dict)
+            for key in ("onebot", "bili", "bridge", "webui")
+        ):
+            return web.json_response({"error": "配置必须为 JSON 对象"}, status=400)
 
-        c = self.cfg
+        async with self._config_lock:
+            if not self._check(request):
+                return web.json_response({"error": "token 无效"}, status=401)
+            return await self._apply_config(payload)
+
+    async def _apply_config(self, payload: dict[str, Any]) -> web.Response:
+        c = deepcopy(self.cfg)
         one = payload.get("onebot") or {}
         bili = payload.get("bili") or {}
         br = payload.get("bridge") or {}
@@ -477,8 +517,11 @@ class WebUI:
         if wu.get("host"):
             c.webui.host = str(wu["host"])
         c.webui.token = keep(c.webui.token, wu.get("token"))
+        if not _is_loopback(c.webui.host) and not c.webui.token:
+            return web.json_response({"error": "非回环地址必须设置访问 token"}, status=400)
 
         path = save_config(c)
+        self.cfg = c
         log.info("配置页保存到 %s", path)
 
         needs_restart: list[str] = []
@@ -491,6 +534,8 @@ class WebUI:
 
         if self.cfg.webui.port != self._port:
             needs_restart.append("webui.port")
+        if self.cfg.webui.host != self._host:
+            needs_restart.append("webui.host")
         return web.json_response(
             {"ok": True, "path": str(path), "needs_restart": needs_restart}
         )
@@ -524,6 +569,8 @@ class WebUI:
 
     # ---------------- 生命周期 ----------------
     async def start(self) -> None:
+        if not _is_loopback(self._host) and not self.cfg.webui.token.strip():
+            raise ValueError("WebUI 监听非回环地址时必须设置访问 token")
         app = web.Application(middlewares=[self._auth_mw])
         app.router.add_get("/", self._index)
         app.router.add_get("/api/config", self._get_config)
