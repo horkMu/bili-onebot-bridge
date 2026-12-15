@@ -31,6 +31,9 @@ send_min_gap = 1.5
 text_chunk_bytes = 1800
 # 单张图片上限（字节）
 max_image_bytes = 10485760
+# 留空时只接受 URL 和 Base64 图片。若需本地图片，设置专用图片目录。
+# 相对目录以本配置文件所在目录为基准。
+local_image_root = ""
 msg_batch = 20
 timeout = 20.0
 
@@ -73,7 +76,7 @@ ignore_msg_types = [3, 5, 10, 11, 13, 306, 501]
 enable = true
 host = "127.0.0.1"
 port = 6200
-# 访问令牌；留空表示不校验（只在 127.0.0.1 且你能确定没人转发进来时这么干）
+# 访问令牌；只有回环地址允许留空。
 token = ""
 # 日志页默认回显行数
 log_lines = 300

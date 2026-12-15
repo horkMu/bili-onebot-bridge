@@ -22,7 +22,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .bili_client import BiliClient, BiliError, PartialSendError, parse_incoming
+import aiohttp
+
+from .bili_client import BiliClient, BiliError, PartialSendError, parse_incoming, read_limited_image
 from .config import Config
 from .onebot import (
     OneBotReverseClient,
@@ -95,10 +97,6 @@ class StateStore:
             del seen[: len(seen) - 800]
         self._dirty = True
 
-    def is_seen(self, talker: int, key: str) -> bool:
-        t = self.ensure(talker)
-        return key in t["seen"]
-
 
 def _msg_key(item: dict) -> str:
     return f"{item.get('msg_key') or 0}:{item.get('ts') or 0}:{item.get('seqno') or 0}"
@@ -142,6 +140,7 @@ class Bridge:
             heartbeat=cfg.onebot.heartbeat,
         )
         self._stop = asyncio.Event()
+        self._image_session: aiohttp.ClientSession | None = None
 
     # ---------------- 启动 ----------------
     async def run(self) -> None:
@@ -163,6 +162,8 @@ class Bridge:
             await asyncio.gather(*tasks, return_exceptions=True)
             self.state.save()
             await self.bili.close()
+            if self._image_session is not None:
+                await self._image_session.close()
 
     async def stop(self) -> None:
         self._stop.set()
@@ -251,40 +252,39 @@ class Bridge:
         st = self.state.ensure(talker)
         first_time = not st.get("initialized")
 
-        new_items = [x for x in items if not self.state.is_seen(talker, _msg_key(x))]
+        seen = set(st["seen"])
         if first_time:
             st["initialized"] = True
-            self.state.mark_seen(talker, [_msg_key(x) for x in items])
             if not self.cfg.bili.catchup_on_start:
+                self.state.mark_seen(talker, [_msg_key(x) for x in items])
                 log.info("首次见到会话 %s，跳过 %d 条历史消息", talker, len(items))
                 return
-        elif not new_items:
-            return
-        else:
-            self.state.mark_seen(talker, [_msg_key(x) for x in new_items])
+            self.state.mark_seen(talker, [])
 
-        for item in new_items:
-            sender = int(item.get("sender") or 0)
-            if sender == self.bili.self_uid:
-                continue  # 自己发的（其他端），不回灌
-            if sender in (0,):
+        for item in items:
+            key = _msg_key(item)
+            if key in seen:
                 continue
+            sender = int(item.get("sender") or 0)
             # 会话层已经按 allow_mids 过滤过 talker，这里再按发送者过滤一次：
             # session_type=1 的会话里 sender 一般等于 talker，但 B 站偶尔会把
             # 系统号/客服号塞进同一个会话，光过滤 talker 不够。
-            if self.cfg.bridge.allow_mids and sender not in self.cfg.bridge.allow_mids:
-                log.info("跳过非白名单 UID %s 的消息（会话 %s）", sender, talker)
-                continue
-            if item["msg_type"] in self.cfg.bridge.ignore_msg_types:
-                if item["msg_type"] in (7, 14) and not self._share_ignore_warned:
-                    self._share_ignore_warned = True
-                    log.warning(
-                        "msg_type=%s 是 B 站分享消息（视频/专栏/直播等），当前被 "
-                        "ignore_msg_types 忽略；如需桥接请把它从配置里移除",
-                        item["msg_type"],
-                    )
-                continue
-            await self._relay_to_onebot(talker, item, items)
+            if sender not in (0, self.bili.self_uid):
+                if self.cfg.bridge.allow_mids and sender not in self.cfg.bridge.allow_mids:
+                    log.info("跳过非白名单 UID %s 的消息（会话 %s）", sender, talker)
+                elif item["msg_type"] in self.cfg.bridge.ignore_msg_types:
+                    if item["msg_type"] in (7, 14) and not self._share_ignore_warned:
+                        self._share_ignore_warned = True
+                        log.warning(
+                            "msg_type=%s 是 B 站分享消息（视频/专栏/直播等），当前被 "
+                            "ignore_msg_types 忽略；如需桥接请把它从配置里移除",
+                            item["msg_type"],
+                        )
+                else:
+                    if not await self._relay_to_onebot(talker, item, items):
+                        return
+            seen.add(key)
+            self.state.mark_seen(talker, [key])
 
     def _note_sent(self, talker: int, keys: Any) -> None:
         """记下本进程刚发出去的 msg_key。
@@ -478,7 +478,9 @@ class Bridge:
 
     async def _relay_to_onebot(
         self, talker: int, item: dict, history: list[dict] | None = None
-    ) -> None:
+    ) -> bool:
+        if not self.onebot.connected:
+            return False
         user_id = self._up.get(talker, talker)
         kind = item.get("kind")
         segments: list[dict] = []
@@ -490,12 +492,12 @@ class Bridge:
         if kind == "text":
             text = (item.get("text") or "").strip()
             if not text:
-                return
+                return True
             segments.append(seg_text(text))
         elif kind == "image":
             url = item.get("url") or ""
             if not url:
-                return
+                return True
             data = await self.bili.download_image(url)
             if data:
                 segments.append(seg_image_base64(base64.b64encode(data).decode()))
@@ -505,7 +507,7 @@ class Bridge:
         else:
             text = (item.get("text") or "").strip()
             if not text:
-                return
+                return True
             segments.append(seg_text(f"[不支持的B站消息类型 {item['msg_type']}] {text}"))
 
         try:
@@ -513,12 +515,13 @@ class Bridge:
             log.info("B站 %s -> OneBot %s 已投递", talker, user_id)
         except Exception as e:
             log.warning("投递到 AstrBot 失败: %s", e)
-            return
+            return False
 
         # 标记已读，避免 B 站端一直红点
         seqno = int(item.get("seqno") or 0)
         if seqno:
             asyncio.create_task(self.bili.update_ack(talker, seqno))
+        return True
 
     # ---------------- AstrBot -> B 站 ----------------
     async def _handle_action(self, action: str, params: dict) -> Any:
@@ -729,47 +732,58 @@ class Bridge:
         raw = data.get("file") or data.get("url") or ""
         if not isinstance(raw, str):
             return None
-        if raw.startswith("base64://"):
-            try:
-                return base64.b64decode(raw[len("base64://"):])
-            except Exception as e:
-                log.warning("base64 图片解码失败: %s", e)
+        limit = self.cfg.bili.max_image_bytes
+        if limit <= 0:
+            return None
+        if raw.startswith("base64://") or (raw.startswith("data:") and "," in raw):
+            encoded = raw[9:] if raw.startswith("base64://") else raw.split(",", 1)[1]
+            # 保留带换行的 base64 输入，并在解码前限制实际分配。
+            encoded = "".join(encoded.split())
+            if len(encoded) > ((limit + 2) // 3) * 4:
                 return None
-        if raw.startswith("data:") and "," in raw:
             try:
-                return base64.b64decode(raw.split(",", 1)[1])
-            except Exception:
+                image = base64.b64decode(encoded, validate=True)
+            except (ValueError, TypeError):
                 return None
+            return image if len(image) <= limit else None
         if raw.startswith(("http://", "https://")):
             return await self._fetch_remote(raw)
-        # 本地路径
-        p = Path(raw[7:] if raw.startswith("file://") else raw)
-        if p.is_file():
-            try:
-                return p.read_bytes()
-            except Exception as e:
-                log.warning("读取本地图片失败 %s: %s", p, e)
-        log.warning("无法解析的图片引用: %.120s", raw)
-        return None
+        if not self.cfg.bili.local_image_root:
+            return None
+        base = self.cfg.path.parent if self.cfg.path else Path.cwd()
+        root = base / self.cfg.bili.local_image_root
+        path = Path(raw[7:] if raw.startswith("file://") else raw)
+        try:
+            return await asyncio.to_thread(_read_local_image, root, path, limit)
+        except (OSError, RuntimeError, ValueError) as e:
+            log.warning("读取本地图片失败: %s", type(e).__name__)
+            return None
 
     async def _fetch_remote(self, url: str) -> bytes | None:
-        import aiohttp
-
         try:
-            async with aiohttp.ClientSession(
+            if self._image_session is None or self._image_session.closed:
+                self._image_session = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
+            async with self._image_session.get(
+                url,
                 timeout=aiohttp.ClientTimeout(total=self.cfg.bili.timeout)
-            ) as s:
-                async with s.get(url) as r:
-                    if r.status != 200:
-                        log.warning("下载图片 HTTP %s: %s", r.status, url[:100])
-                        return None
-                    b = await r.read()
-                    if len(b) > self.cfg.bili.max_image_bytes:
-                        return None
-                    return b
+            ) as r:
+                if r.status != 200:
+                    log.warning("下载图片 HTTP %s", r.status)
+                    return None
+                return await read_limited_image(r, self.cfg.bili.max_image_bytes)
         except Exception as e:
-            log.warning("下载图片异常 %s: %s", url[:100], e)
+            log.warning("下载图片异常: %s", type(e).__name__)
             return None
+
+
+def _read_local_image(root: Path, path: Path, limit: int) -> bytes | None:
+    root = root.resolve(strict=True)
+    path = (root / path).resolve(strict=True)
+    if not path.is_relative_to(root) or not path.is_file():
+        return None
+    with path.open("rb") as stream:
+        image = stream.read(limit + 1)
+    return image if len(image) <= limit else None
 
 
 def setup_logging(level: str, log_file: str = "") -> None:

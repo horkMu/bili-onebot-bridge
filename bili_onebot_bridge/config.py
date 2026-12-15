@@ -76,6 +76,8 @@ class BiliConfig:
     text_chunk_bytes: int = 1800
     # 图片下载上限
     max_image_bytes: int = 20 * 1024 * 1024
+    # OneBot 可读取的本地图片目录，留空则禁用本地路径。
+    local_image_root: str = ""
     # 轮询批次
     msg_batch: int = 20
     timeout: float = 20.0

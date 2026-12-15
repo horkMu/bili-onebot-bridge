@@ -442,12 +442,9 @@ class BiliClient:
             return None
         s = await self._get_session()
         for attempt in range(2):
-            async with s.get(url) as r:
+            async with s.get(url, allow_redirects=False) as r:
                 if r.status == 200:
-                    data = await r.read()
-                    if len(data) > self._max_image:
-                        return None
-                    return data
+                    return await read_limited_image(r, self._max_image)
                 if r.status == 412 and attempt == 0:
                     self._buvid_ready = False
                     await self._ensure_buvid()
@@ -457,6 +454,16 @@ class BiliClient:
 
 
 # ---------------- 工具函数 ----------------
+async def read_limited_image(response: aiohttp.ClientResponse, limit: int) -> bytes | None:
+    """限制实际读取的图片字节数，包括 HTTP 解压后的内容。"""
+    data = bytearray()
+    async for chunk in response.content.iter_chunked(64 * 1024):
+        if len(data) + len(chunk) > limit:
+            return None
+        data.extend(chunk)
+    return bytes(data)
+
+
 # 切分优先级的层次，越靠前越像"话说完了"。同一层里取窗口内最靠后的位置。
 _BREAK_TIERS: tuple[tuple[str, ...], ...] = (
     ("\n\n",),                                   # 段落
